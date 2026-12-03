@@ -173,7 +173,9 @@ export interface FinancialStats {
 export interface DatabaseStatus {
   connected: boolean;
   schemaReady: boolean;
+  checking?: boolean;
   missingTables: string[];
+  missingUpdates?: string[];
   projectRef: string;
   lastChecked: number;
   error?: string;

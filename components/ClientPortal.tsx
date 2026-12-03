@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   User,
   Phone,
@@ -6,7 +6,6 @@ import {
   Sparkles,
   Calendar,
   Save,
-  LogIn,
   Search,
   CheckCircle,
   CreditCard,
@@ -22,11 +21,10 @@ import {
 import { NAIL_SHAPES, PAYMENT_METHODS } from '../constants';
 import { formatCurrency } from '../utils';
 import { normalizePhoneId } from '../src/lib/database';
-import Auth from './Auth';
-import { User as SupabaseUser } from '@supabase/supabase-js';
+
+const LAST_FICHA_PHONE_KEY = 'nails_by_diva_last_ficha_phone';
 
 interface ClientPortalProps {
-  user: SupabaseUser | null;
   clients: ClientProfile[];
   appointments: Appointment[];
   payments: PaymentRecord[];
@@ -36,7 +34,6 @@ interface ClientPortalProps {
 }
 
 const ClientPortal: React.FC<ClientPortalProps> = ({
-  user,
   clients,
   appointments,
   payments,
@@ -44,59 +41,69 @@ const ClientPortal: React.FC<ClientPortalProps> = ({
   onSaveClient,
   onGoToBooking
 }) => {
-  const [phoneQuery, setPhoneQuery] = useState('');
-  const [activeClientId, setActiveClientId] = useState<string | null>(null);
-  const [showAuthBox, setShowAuthBox] = useState(false);
+  const [phoneQuery, setPhoneQuery] = useState(() => {
+    try {
+      return localStorage.getItem(LAST_FICHA_PHONE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [activeClientId, setActiveClientId] = useState<string | null>(() => {
+    try {
+      const saved = localStorage.getItem(LAST_FICHA_PHONE_KEY);
+      if (saved && saved.replace(/\D/g, '').length >= 6) {
+        return normalizePhoneId(saved);
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
   const [saving, setSaving] = useState(false);
 
   const matchedClient = useMemo(() => {
-    if (activeClientId) {
-      const byId = clients.find((c) => c.id === activeClientId);
-      if (byId) return byId;
-    }
-    if (user) {
-      const byAuth = clients.find(
-        (c) =>
-          c.authUserId === user.id ||
-          (user.email && c.email?.toLowerCase() === user.email.toLowerCase())
-      );
-      if (byAuth) return byAuth;
-    }
-    return null;
-  }, [clients, activeClientId, user]);
+    if (!activeClientId) return null;
+    return clients.find((c) => c.id === activeClientId) || null;
+  }, [clients, activeClientId]);
 
   const [form, setForm] = useState<Partial<ClientProfile>>({});
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (matchedClient) {
       setForm(matchedClient);
-    } else if (user) {
-      setForm({
-        id: `CLI-AUTH-${user.id.slice(0, 8)}`,
-        authUserId: user.id,
-        fullName: (user.user_metadata?.full_name as string) || '',
-        email: user.email || '',
-        phone: '',
-        totalVisits: 0,
-        totalSpent: 0
-      });
+    } else if (activeClientId && phoneQuery.trim()) {
+      setForm((prev) =>
+        prev.id === activeClientId
+          ? prev
+          : {
+              id: activeClientId,
+              fullName: '',
+              phone: phoneQuery.trim(),
+              nailShape: 'Almendra',
+              preferredPayment: PaymentMethod.TRANSFER,
+              totalVisits: 0,
+              totalSpent: 0
+            }
+      );
     }
-  }, [matchedClient, user]);
+  }, [matchedClient, activeClientId, phoneQuery]);
 
   const clientAppointments = useMemo(() => {
     const cleanPhone = (form.phone || matchedClient?.phone || '').replace(/\D/g, '');
-    return appointments.filter((a) => {
-      if (user && a.user_id === user.id) return true;
-      if (cleanPhone && a.phone.replace(/\D/g, '') === cleanPhone) return true;
-      return false;
-    });
-  }, [appointments, form.phone, matchedClient, user]);
+    if (!cleanPhone) return [];
+    return appointments.filter((a) => a.phone.replace(/\D/g, '') === cleanPhone);
+  }, [appointments, form.phone, matchedClient]);
 
   const handleLookupPhone = (e: React.FormEvent) => {
     e.preventDefault();
     const digits = phoneQuery.replace(/\D/g, '');
     if (digits.length < 6) return;
     const id = normalizePhoneId(digits);
+    try {
+      localStorage.setItem(LAST_FICHA_PHONE_KEY, phoneQuery.trim());
+    } catch {
+      // Ignore storage error
+    }
     const existing = clients.find(
       (c) => c.id === id || c.phone.replace(/\D/g, '') === digits
     );
@@ -109,7 +116,7 @@ const ClientPortal: React.FC<ClientPortalProps> = ({
         id,
         fullName: '',
         phone: phoneQuery.trim(),
-        email: user?.email || '',
+        email: '',
         nailShape: 'Almendra',
         preferredPayment: PaymentMethod.TRANSFER,
         totalVisits: 0,
@@ -126,7 +133,6 @@ const ClientPortal: React.FC<ClientPortalProps> = ({
       const id = form.id || normalizePhoneId(form.phone);
       const record: ClientProfile = {
         id,
-        authUserId: form.authUserId || user?.id,
         fullName: form.fullName.trim(),
         phone: form.phone.trim(),
         email: form.email?.trim() || undefined,
@@ -143,31 +149,36 @@ const ClientPortal: React.FC<ClientPortalProps> = ({
       };
       await onSaveClient(record);
       setActiveClientId(record.id);
+      try {
+        localStorage.setItem(LAST_FICHA_PHONE_KEY, record.phone);
+      } catch {
+        // Ignore storage error
+      }
     } finally {
       setSaving(false);
     }
   };
 
   const serviceOptions = useMemo(() => Object.values(catalog || {}), [catalog]);
-  const hasActiveForm = Boolean(matchedClient || activeClientId || user);
+  const hasActiveForm = Boolean(matchedClient || activeClientId);
 
   return (
     <div className="w-full max-w-5xl mx-auto px-2 sm:px-4 pb-20 space-y-8 animate-in fade-in duration-500">
       <div className="text-center space-y-2">
         <p className="text-xs font-semibold tracking-[0.28em] uppercase text-brand-800/75">
-          Perfil Personalizado
+          Perfil Personalizado · Sin Login
         </p>
         <h2 className="font-serif text-3xl sm:text-4xl text-brand-900">
           Mi Ficha de Clienta
         </h2>
         <p className="text-sm text-brand-800 max-w-xl mx-auto">
-          Consulta tus turnos, historial de pagos y guarda tus preferencias de uñas sin
-          necesidad de contraseña, o inicia sesión para sincronizar tu cuenta.
+          Ingresa tu WhatsApp para consultar tus turnos, historial de pagos y guardar tus
+          preferencias de uñas directamente sin contraseñas.
         </p>
       </div>
 
-      {/* Buscador rápido por WhatsApp o Login */}
-      <div className="bg-white p-6 md:p-8 rounded-3xl border border-brand-200 shadow-sm space-y-5">
+      {/* Buscador rápido por WhatsApp */}
+      <div className="bg-white p-6 md:p-8 rounded-3xl border border-brand-200 shadow-sm">
         <form
           onSubmit={handleLookupPhone}
           className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end"
@@ -193,22 +204,7 @@ const ClientPortal: React.FC<ClientPortalProps> = ({
           >
             <Search className="w-4 h-4 text-gold-400" /> Abrir Mi Ficha
           </button>
-          {!user && (
-            <button
-              type="button"
-              onClick={() => setShowAuthBox(!showAuthBox)}
-              className="px-5 py-3.5 bg-brand-50 border border-brand-200 text-brand-900 rounded-2xl text-xs font-bold uppercase tracking-wider hover:bg-brand-100 transition-colors flex items-center justify-center gap-2 min-h-[48px]"
-            >
-              <LogIn className="w-4 h-4" /> {showAuthBox ? 'Ocultar Login' : 'Con Cuenta'}
-            </button>
-          )}
         </form>
-
-        {showAuthBox && !user && (
-          <div className="pt-4 border-t border-brand-100">
-            <Auth onSuccess={() => setShowAuthBox(false)} />
-          </div>
-        )}
       </div>
 
       {hasActiveForm && (

@@ -85,7 +85,20 @@ export const syncToGoogleSheets = async (webhookUrl: string, appointment: Appoin
   }
 };
 
-export const generateWhatsAppLink = (apt: Appointment, isReminder: boolean = false, overrideStatus?: AppointmentStatus): string => {
+export const sanitizeWhatsAppPhone = (raw: string): string => {
+  const digits = (raw || '').replace(/\D/g, '');
+  if (digits.startsWith('09') && digits.length >= 9) {
+    return `595${digits.slice(1)}`;
+  }
+  return digits || BUSINESS_PHONE;
+};
+
+export const generateWhatsAppLink = (
+  apt: Appointment,
+  _isReminder: boolean = false,
+  overrideStatus?: AppointmentStatus,
+  businessPhone?: string
+): string => {
   let text = "";
   const status = overrideStatus || apt.status;
 
@@ -100,7 +113,7 @@ export const generateWhatsAppLink = (apt: Appointment, isReminder: boolean = fal
   }
 
   const useClientPhone = status === AppointmentStatus.CONFIRMED || status === AppointmentStatus.COMPLETED || status === AppointmentStatus.IN_REVIEW;
-  const phone = useClientPhone ? apt.phone : BUSINESS_PHONE;
+  const phone = sanitizeWhatsAppPhone(useClientPhone ? apt.phone : (businessPhone || BUSINESS_PHONE));
   return `https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(text)}`;
 };
 
@@ -114,12 +127,12 @@ export const compressImage = (file: File): Promise<string> => {
       img.onload = () => {
         const canvas = document.createElement('canvas');
         const MAX_WIDTH = 800;
-        const scaleSize = MAX_WIDTH / img.width;
-        canvas.width = MAX_WIDTH;
-        canvas.height = img.height * scaleSize;
+        const scaleSize = Math.min(1, MAX_WIDTH / img.width);
+        canvas.width = Math.round(img.width * scaleSize);
+        canvas.height = Math.round(img.height * scaleSize);
         const ctx = canvas.getContext('2d');
         ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL('image/jpeg', 0.7));
+        resolve(canvas.toDataURL('image/jpeg', 0.75));
       };
     };
     reader.onerror = reject;

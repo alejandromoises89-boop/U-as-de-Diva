@@ -344,10 +344,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const profitMargin = stats.income > 0 ? Math.round((stats.net / stats.income) * 100) : 0;
 
-  const handleNotifyStatus = async (apt: Appointment, status: AppointmentStatus) => {
+  const handleNotifyStatus = (apt: Appointment, status: AppointmentStatus) => {
     onUpdateStatus(apt.id, status);
-    const link = generateWhatsAppLink(apt, false, status);
-    window.open(link, '_blank');
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -404,12 +402,22 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
               </h3>
               <span
                 className={`px-3 py-1 rounded-full text-[9px] font-black uppercase tracking-wider ${
-                  dbStatus.schemaReady
+                  dbStatus.checking
+                    ? 'bg-brand-100 text-brand-800'
+                    : dbStatus.schemaReady && !(dbStatus.missingUpdates?.length)
                     ? 'bg-green-100 text-green-700'
                     : 'bg-amber-100 text-amber-800'
                 }`}
               >
-                {dbStatus.schemaReady ? 'Conectado y Activo ✓' : 'Faltan Tablas SQL'}
+                {dbStatus.checking
+                  ? 'Verificando...'
+                  : dbStatus.schemaReady && !(dbStatus.missingUpdates?.length)
+                  ? 'Conectado y Activo ✓'
+                  : dbStatus.schemaReady
+                  ? 'Actualización SQL Pendiente'
+                  : !dbStatus.connected
+                  ? 'Error de Conexión'
+                  : 'Faltan Tablas SQL'}
               </span>
             </div>
             <p className="text-[10px] font-black uppercase text-brand-400 tracking-widest mt-1">
@@ -442,18 +450,40 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       </div>
 
-      {/* ALERTA DE TABLAS FALTANTES EN SUPABASE */}
-      {!dbStatus.schemaReady && (
+      {/* ALERTA DE TABLAS O ACTUALIZACIONES SQL EN SUPABASE */}
+      {!dbStatus.checking &&
+        (!dbStatus.schemaReady || (dbStatus.missingUpdates?.length || 0) > 0) && (
         <div className="bg-amber-50 border-2 border-amber-200 rounded-[2rem] p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
           <div className="space-y-1">
             <p className="text-xs font-black uppercase tracking-wider text-amber-900">
-              Conexión con Supabase lista · Crea las tablas con 1 clic
+              {dbStatus.missingTables.length > 0
+                ? 'Conexión con Supabase lista · Crea las tablas con 1 clic'
+                : dbStatus.missingUpdates?.length
+                ? 'Tablas conectadas · Actualización de columnas disponible'
+                : 'No se pudo verificar el esquema de Supabase'}
             </p>
             <p className="text-xs text-amber-800 leading-relaxed">
-              Tu proyecto <span className="font-mono font-bold">{dbStatus.projectRef}</span> está
-              conectado, pero aún faltan las tablas ({dbStatus.missingTables.join(', ')}). Copia
-              el SQL, pégalo en tu SQL Editor de Supabase y pulsa "Run", luego presiona
-              Sincronizar.
+              {dbStatus.missingTables.length > 0 ? (
+                <>
+                  Tu proyecto <span className="font-mono font-bold">{dbStatus.projectRef}</span>{' '}
+                  está conectado, pero aún faltan las tablas ({dbStatus.missingTables.join(', ')}).
+                  Copia el SQL, pégalo en tu SQL Editor de Supabase y pulsa "Run", luego presiona
+                  Sincronizar.
+                </>
+              ) : dbStatus.missingUpdates?.length ? (
+                <>
+                  Tu proyecto <span className="font-mono font-bold">{dbStatus.projectRef}</span>{' '}
+                  ya tiene las 7 tablas creadas y funcionando. Para activar los campos nuevos (
+                  {dbStatus.missingUpdates.join(', ')}), copia el Script SQL actualizado, pulsa
+                  "Run" en Supabase y luego presiona Sincronizar.
+                </>
+              ) : (
+                <>
+                  Hubo un problema temporal al consultar{' '}
+                  <span className="font-mono font-bold">{dbStatus.projectRef}</span>:{' '}
+                  {dbStatus.error || 'Verifica tu conexión y presiona Sincronizar.'}
+                </>
+              )}
             </p>
           </div>
           <div className="flex flex-wrap gap-2 shrink-0">
@@ -1133,6 +1163,15 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           </button>
                         </>
                       )}
+                      <a
+                        href={generateWhatsAppLink(a, false, a.status, settings.businessPhone)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="p-3 bg-[#25D366]/15 text-[#128C7E] rounded-xl hover:bg-[#25D366] hover:text-white transition-all flex items-center justify-center gap-1.5 text-[8px] font-black uppercase"
+                        title="Notificar por WhatsApp"
+                      >
+                        <MessageCircle className="w-4 h-4" /> WhatsApp
+                      </a>
                       <button
                         onClick={() => onDelete(a.id)}
                         className="p-3 bg-red-50 text-red-400 rounded-xl hover:bg-red-500 hover:text-white transition-all"

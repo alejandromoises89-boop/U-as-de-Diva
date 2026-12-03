@@ -388,13 +388,14 @@ const Confirmation: React.FC<ConfirmationProps> = ({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => window.open(generateWhatsAppLink(appointment), '_blank')}
+        <a
+          href={generateWhatsAppLink(appointment, false, undefined, settings.businessPhone)}
+          target="_blank"
+          rel="noopener noreferrer"
           className="w-full py-4 rounded-2xl font-bold text-xs sm:text-sm uppercase tracking-wider bg-[#25D366] text-white shadow-lg flex items-center justify-center gap-2.5 active:scale-[0.99] min-h-[52px]"
         >
           <MessageCircle className="w-5 h-5" /> Enviar Ticket por WhatsApp
-        </button>
+        </a>
 
         {!isFavoriteSaved && (
           <button

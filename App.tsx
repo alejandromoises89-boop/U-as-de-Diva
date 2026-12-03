@@ -6,7 +6,6 @@ import AdminGate from './components/AdminGate';
 import Confirmation from './components/Confirmation';
 import ServiceCatalog from './components/ServiceCatalog';
 import ReviewSection from './components/ReviewSection';
-import Auth from './components/Auth';
 import ClientPortal from './components/ClientPortal';
 import PWAInstallButton from './components/PWAInstallButton';
 import OfflineIndicator from './components/OfflineIndicator';
@@ -19,7 +18,6 @@ import {
   CatalogItem,
   ToastNotification,
   FavoriteBooking,
-  Profile,
   PaymentRecord,
   DatabaseStatus,
   ClientProfile
@@ -36,14 +34,11 @@ import {
   CheckCircle,
   AlertCircle,
   X,
-  LogOut,
-  User,
-  LogIn,
   ClipboardList,
   Sparkles,
   Calendar
 } from 'lucide-react';
-import { supabase, SUPABASE_PROJECT_REF } from './src/lib/supabase';
+import { SUPABASE_PROJECT_REF } from './src/lib/supabase';
 import {
   loadAllFromDatabase,
   createOrderWithPaymentInDb,
@@ -63,16 +58,12 @@ import {
   addReviewInDb,
   saveSettingsInDb
 } from './src/lib/database';
-import { User as SupabaseUser } from '@supabase/supabase-js';
-import { requestNotificationPermission } from './src/lib/firebase';
 
 const App: React.FC = () => {
-  const [user, setUser] = useState<SupabaseUser | null>(null);
-  const [profile, setProfile] = useState<Profile | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
 
   const [currentView, setCurrentView] = useState<
-    'booking' | 'ficha' | 'admin' | 'success' | 'auth'
+    'booking' | 'ficha' | 'admin' | 'success'
   >('booking');
 
   const [clients, setClients] = useState<ClientProfile[]>([]);
@@ -103,7 +94,9 @@ const App: React.FC = () => {
   const [dbStatus, setDbStatus] = useState<DatabaseStatus>({
     connected: true,
     schemaReady: false,
+    checking: true,
     missingTables: [],
+    missingUpdates: [],
     projectRef: SUPABASE_PROJECT_REF,
     lastChecked: Date.now()
   });
@@ -132,44 +125,14 @@ const App: React.FC = () => {
   useEffect(() => {
     fetchAllData();
 
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setUser(session?.user ?? null);
-      if (session?.user) {
-        fetchProfile(session.user.id);
-        requestNotificationPermission().catch(() => undefined);
-      }
-    });
-
-    const {
-      data: { subscription }
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
-      if (session?.user) {
-        fetchProfile(session.user.id);
-      } else {
-        setProfile(null);
-      }
-    });
-
     const unsubscribeRealtime = subscribeToBookingUpdates(() => {
       fetchAllData();
     });
 
     return () => {
-      subscription.unsubscribe();
       unsubscribeRealtime();
     };
   }, [fetchAllData]);
-
-  const fetchProfile = async (userId: string) => {
-    const { data } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', userId)
-      .maybeSingle();
-
-    if (data) setProfile(data);
-  };
 
   const handleCreateOrder = async (
     newAppointment: Appointment,
@@ -309,13 +272,6 @@ const App: React.FC = () => {
     );
   };
 
-  const handleLogout = async () => {
-    await supabase.auth.signOut();
-    setUser(null);
-    setProfile(null);
-    setAdminToken(null);
-    setCurrentView('booking');
-  };
 
   const handleUpdateSettings = async (newSettings: AppSettings) => {
     setSettings(newSettings);
@@ -416,28 +372,12 @@ const App: React.FC = () => {
       {/* Barra Superior Compacta — accesible sin login */}
       <div className="bg-white/95 backdrop-blur-md border-b border-brand-200 px-3 sm:px-5 py-2 flex justify-between items-center gap-2 sticky top-0 z-50">
         <div className="flex items-center gap-2.5 min-w-0">
-          {user ? (
-            <>
-              <div className="w-8 h-8 rounded-full bg-brand-200 flex items-center justify-center text-brand-900 font-bold shrink-0">
-                {profile?.full_name?.charAt(0) || <User className="w-4 h-4" />}
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-bold text-brand-900 truncate">
-                  {profile?.full_name || user.email || 'Diva'}
-                </p>
-                <p className="text-[10px] text-brand-400 uppercase tracking-wider">
-                  {profile?.role || 'Cliente'}
-                </p>
-              </div>
-            </>
-          ) : (
-            <button
-              onClick={() => setCurrentView('booking')}
-              className="text-xs font-serif font-bold tracking-wider text-brand-900 hover:text-gold-600 transition-colors truncate"
-            >
-              NAILS by Diva · Reservas Online
-            </button>
-          )}
+          <button
+            onClick={() => setCurrentView('booking')}
+            className="text-xs font-serif font-bold tracking-wider text-brand-900 hover:text-gold-600 transition-colors truncate"
+          >
+            NAILS by Diva · Reservas Online
+          </button>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -470,27 +410,6 @@ const App: React.FC = () => {
             )}
             <span>{currentView === 'admin' ? 'Ver Sitio Web' : 'Panel Admin'}</span>
           </button>
-
-          {!user ? (
-            <button
-              onClick={() => setCurrentView(currentView === 'auth' ? 'booking' : 'auth')}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-brand-200 text-brand-800 text-xs font-semibold hover:bg-brand-50 transition-all min-h-[40px]"
-              title="Acceso opcional con cuenta"
-            >
-              <LogIn className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">
-                {currentView === 'auth' ? 'Reservar' : 'Cuenta'}
-              </span>
-            </button>
-          ) : (
-            <button
-              onClick={handleLogout}
-              className="p-2 rounded-xl text-brand-800 hover:bg-red-50 hover:text-red-600 transition-all min-w-[40px] min-h-[40px] flex items-center justify-center"
-              title="Cerrar Sesión"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          )}
         </div>
       </div>
 
@@ -518,12 +437,6 @@ const App: React.FC = () => {
       </div>
 
       <main className="flex-grow container mx-auto px-3 sm:px-4 py-8 relative">
-        {currentView === 'auth' && (
-          <div className="py-10">
-            <Auth onSuccess={() => setCurrentView('ficha')} />
-          </div>
-        )}
-
         {currentView === 'booking' && (
           <div className="animate-in fade-in duration-700 space-y-12">
             <div id="catalog-section">
@@ -539,8 +452,6 @@ const App: React.FC = () => {
                 clients={clients}
                 favorites={favorites}
                 settings={settings}
-                user={user}
-                profile={profile}
               />
             </div>
             <ReviewSection
@@ -559,7 +470,6 @@ const App: React.FC = () => {
 
         {currentView === 'ficha' && (
           <ClientPortal
-            user={user}
             clients={clients}
             appointments={appointments}
             payments={payments}

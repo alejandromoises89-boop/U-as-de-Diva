@@ -26,8 +26,21 @@ const app = express();
 const PORT = 3000;
 
 // Supabase Setup (server-side service role stays strictly in process.env)
-const supabaseUrl = process.env.SUPABASE_URL || "https://stkoctnsbmgxrvpfmozo.supabase.co";
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const DEFAULT_SUPABASE_URL = "https://stkoctnsbmgxrvpfmozo.supabase.co";
+function normalizeServerSupabaseUrl(raw?: string): string {
+  if (!raw) return DEFAULT_SUPABASE_URL;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.hostname.endsWith(".supabase.co")) {
+      return parsed.origin;
+    }
+    return DEFAULT_SUPABASE_URL;
+  } catch {
+    return DEFAULT_SUPABASE_URL;
+  }
+}
+const supabaseUrl = normalizeServerSupabaseUrl(process.env.SUPABASE_URL);
+const supabaseServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
 
 let supabase: any;
 try {
@@ -282,7 +295,7 @@ app.post("/api/create-checkout-session", async (req, res) => {
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: "spa",
     });
     app.use(vite.middlewares);

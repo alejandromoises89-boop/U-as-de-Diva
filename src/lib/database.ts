@@ -48,6 +48,18 @@ const isMissingTableError = (error: any): boolean => {
   );
 };
 
+const isMissingColumnError = (error: any): boolean => {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    (msg.includes('column') && msg.includes('does not exist')) ||
+    msg.includes('could not find the')
+  );
+};
+
 const readLocal = <T>(key: string, fallback: T): T => {
   try {
     const raw = localStorage.getItem(key);
@@ -200,20 +212,23 @@ const mapPaymentToRow = (pay: PaymentRecord) => ({
 const mapRowToService = (row: any): CatalogItem => {
   const fallback = DEFAULT_CATALOG[row.id];
   const rawImage = row.image || '';
+  const isStaleLocalAsset =
+    rawImage.includes('images.unsplash.com') || rawImage.startsWith('/src/assets/');
   const resolvedImage =
-    rawImage && !rawImage.includes('images.unsplash.com')
-      ? rawImage
-      : fallback?.image || rawImage;
+    rawImage && !isStaleLocalAsset ? rawImage : fallback?.image || rawImage;
 
   return {
     id: row.id,
     title: row.title,
     price: Number(row.price || 0),
-    description: row.description || '',
+    description: row.description || fallback?.description || '',
     image: resolvedImage,
-    durationMinutes: row.duration_minutes ? Number(row.duration_minutes) : fallback?.durationMinutes || 90,
+    durationMinutes: row.duration_minutes
+      ? Number(row.duration_minutes)
+      : fallback?.durationMinutes || 90,
     active: row.active !== undefined ? Boolean(row.active) : true,
-    sortOrder: row.sort_order !== undefined ? Number(row.sort_order) : fallback?.sortOrder || 99
+    sortOrder:
+      row.sort_order !== undefined ? Number(row.sort_order) : fallback?.sortOrder || 99
   };
 };
 
@@ -231,11 +246,22 @@ const mapServiceToRow = (item: CatalogItem) => ({
 
 export const checkDatabaseHealth = async (): Promise<DatabaseStatus> => {
   const missingTables: string[] = [];
+  const missingUpdates: string[] = [];
   let connected = true;
   let lastError: string | undefined;
 
-  for (const table of TABLES_TO_CHECK) {
-    const { error } = await supabase.from(table).select('id').limit(1);
+  const tableChecks = await Promise.all(
+    TABLES_TO_CHECK.map(async (table) => {
+      try {
+        const { error } = await supabase.from(table).select('id').limit(1);
+        return { table, error };
+      } catch (err: any) {
+        return { table, error: { message: err?.message || 'Error de conexión' } };
+      }
+    })
+  );
+
+  for (const { table, error } of tableChecks) {
     if (error) {
       if (isMissingTableError(error)) {
         missingTables.push(table);
@@ -246,10 +272,26 @@ export const checkDatabaseHealth = async (): Promise<DatabaseStatus> => {
     }
   }
 
+  if (connected && missingTables.length === 0) {
+    const [aptColsRes, payColsRes] = await Promise.all([
+      supabase.from('appointments').select('id, client_id, nail_shape').limit(1),
+      supabase.from('payments').select('id, client_id').limit(1)
+    ]);
+
+    if (aptColsRes.error && isMissingColumnError(aptColsRes.error)) {
+      missingUpdates.push('citas (client_id, nail_shape e índice único)');
+    }
+    if (payColsRes.error && isMissingColumnError(payColsRes.error)) {
+      missingUpdates.push('pagos (client_id)');
+    }
+  }
+
   return {
     connected,
     schemaReady: connected && missingTables.length === 0,
+    checking: false,
     missingTables,
+    missingUpdates,
     projectRef: SUPABASE_PROJECT_REF,
     lastChecked: Date.now(),
     error: lastError
@@ -472,9 +514,15 @@ export const createOrderWithPaymentInDb = async (
   const linkedPayment: PaymentRecord = { ...payment, clientId };
 
   // 3. Insertar reserva con protección atómica contra doble reserva (código PostgreSQL 23505)
-  const { error: aptErr } = await supabase
-    .from('appointments')
-    .insert(mapAppointmentToRow(linkedAppointment));
+  const aptRow = mapAppointmentToRow(linkedAppointment);
+  let { error: aptErr } = await supabase.from('appointments').insert(aptRow);
+
+  // Compatibilidad automática si el usuario aún no ejecutó el ALTER TABLE para client_id / nail_shape
+  if (aptErr && isMissingColumnError(aptErr)) {
+    const { client_id: _c, nail_shape: _n, ...legacyAptRow } = aptRow;
+    const retryRes = await supabase.from('appointments').insert(legacyAptRow);
+    aptErr = retryRes.error;
+  }
 
   if (aptErr) {
     const isDuplicateSlot =
@@ -509,9 +557,13 @@ export const createOrderWithPaymentInDb = async (
       : [clientFicha, ...existingLocalClients]
   );
 
-  const { error: payErr } = await supabase
-    .from('payments')
-    .insert(mapPaymentToRow(linkedPayment));
+  const payRow = mapPaymentToRow(linkedPayment);
+  let { error: payErr } = await supabase.from('payments').insert(payRow);
+  if (payErr && isMissingColumnError(payErr)) {
+    const { client_id: _c, ...legacyPayRow } = payRow;
+    const retryPay = await supabase.from('payments').insert(legacyPayRow);
+    payErr = retryPay.error;
+  }
 
   if (payErr) {
     return { savedToSupabase: false, error: payErr.message, clientFicha };

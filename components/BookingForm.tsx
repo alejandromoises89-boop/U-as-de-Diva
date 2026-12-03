@@ -30,13 +30,11 @@ import {
   CatalogItem,
   ClientProfile,
   FavoriteBooking,
-  AppSettings,
-  Profile
+  AppSettings
 } from '../types';
 import { BANKING_DETAILS, NAIL_SHAPES, PAYMENT_METHODS } from '../constants';
 import { generateId, formatCurrency, formatDate, generateTimeSlots } from '../utils';
 import { uploadImageAsset } from '../src/lib/database';
-import { User as SupabaseUser } from '@supabase/supabase-js';
 
 interface BookingFormProps {
   onCreateOrder: (appointment: Appointment, payment: PaymentRecord) => Promise<void>;
@@ -47,8 +45,6 @@ interface BookingFormProps {
   clients?: ClientProfile[];
   favorites: Record<string, FavoriteBooking>;
   settings: AppSettings;
-  user: SupabaseUser | null;
-  profile: Profile | null;
 }
 
 const PAYMENT_META: Record<
@@ -85,9 +81,7 @@ const BookingForm: React.FC<BookingFormProps> = ({
   existingAppointments = [],
   clients = [],
   favorites = {},
-  settings,
-  user,
-  profile
+  settings
 }) => {
   const getLocalTodayStr = () => {
     const now = new Date();
@@ -103,8 +97,8 @@ const BookingForm: React.FC<BookingFormProps> = ({
   }, [catalog]);
 
   const [formData, setFormData] = useState({
-    name: profile?.full_name || '',
-    email: user?.email || '',
+    name: '',
+    email: '',
     date: getLocalTodayStr(),
     time: '',
     service: activeServices[0]?.id || Object.keys(catalog)[0] || '',
@@ -114,7 +108,7 @@ const BookingForm: React.FC<BookingFormProps> = ({
     payerName: '',
     paymentReference: '',
     notes: '',
-    phone: profile?.phone || ''
+    phone: ''
   });
 
   const [proofPreview, setProofPreview] = useState<string>('');
@@ -136,22 +130,12 @@ const BookingForm: React.FC<BookingFormProps> = ({
   const matchedFicha = useMemo(() => {
     const cleanPhone = formData.phone.replace(/\D/g, '');
     if (cleanPhone.length >= 6) {
-      const byPhone = clients.find(
-        (c) => c.phone.replace(/\D/g, '') === cleanPhone
-      );
-      if (byPhone) return byPhone;
-    }
-    if (user) {
       return (
-        clients.find(
-          (c) =>
-            c.authUserId === user.id ||
-            (user.email && c.email?.toLowerCase() === user.email.toLowerCase())
-        ) || null
+        clients.find((c) => c.phone.replace(/\D/g, '') === cleanPhone) || null
       );
     }
     return null;
-  }, [clients, formData.phone, user]);
+  }, [clients, formData.phone]);
 
   const clientFavorite = useMemo(() => {
     const cleanPhone = formData.phone.replace(/\D/g, '');
@@ -341,7 +325,6 @@ const BookingForm: React.FC<BookingFormProps> = ({
 
       const newAppointment: Appointment = {
         id: appointmentId,
-        user_id: user?.id,
         service_id: selectedServiceObj.id,
         service: selectedServiceObj.title,
         date: formData.date,
