@@ -40,6 +40,7 @@ import { User as SupabaseUser } from '@supabase/supabase-js';
 
 interface BookingFormProps {
   onCreateOrder: (appointment: Appointment, payment: PaymentRecord) => Promise<void>;
+  onRefreshSlots?: () => Promise<void>;
   preSelectedService?: string;
   catalog: Record<string, CatalogItem>;
   existingAppointments: Appointment[];
@@ -78,6 +79,7 @@ const PAYMENT_META: Record<
 
 const BookingForm: React.FC<BookingFormProps> = ({
   onCreateOrder,
+  onRefreshSlots,
   preSelectedService,
   catalog,
   existingAppointments = [],
@@ -87,6 +89,13 @@ const BookingForm: React.FC<BookingFormProps> = ({
   user,
   profile
 }) => {
+  const getLocalTodayStr = () => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+      now.getDate()
+    ).padStart(2, '0')}`;
+  };
+
   const activeServices = useMemo(() => {
     return (Object.values(catalog) as CatalogItem[])
       .filter((s) => s.active !== false)
@@ -96,7 +105,7 @@ const BookingForm: React.FC<BookingFormProps> = ({
   const [formData, setFormData] = useState({
     name: profile?.full_name || '',
     email: user?.email || '',
-    date: new Date().toISOString().split('T')[0],
+    date: getLocalTodayStr(),
     time: '',
     service: activeServices[0]?.id || Object.keys(catalog)[0] || '',
     nailShape: 'Almendra',
@@ -203,6 +212,7 @@ const BookingForm: React.FC<BookingFormProps> = ({
     const month = currentMonth.getMonth();
     const firstDay = new Date(year, month, 1).getDay();
     const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const todayStr = getLocalTodayStr();
 
     const days = [];
     for (let i = 0; i < firstDay; i++) days.push(null);
@@ -210,15 +220,16 @@ const BookingForm: React.FC<BookingFormProps> = ({
       const dateStr = `${year}-${(month + 1).toString().padStart(2, '0')}-${d
         .toString()
         .padStart(2, '0')}`;
-      const isPast = dateStr < new Date().toISOString().split('T')[0];
+      const isPast = dateStr < todayStr;
 
-      const takenCount = existingAppointments.filter(
-        (a) =>
-          a.date === dateStr &&
-          a.status !== AppointmentStatus.COMPLETED &&
-          a.status !== AppointmentStatus.CANCELLED
-      ).length;
-      const isFull = takenCount >= dynamicTimeSlots.length;
+      const takenSet = new Set(
+        existingAppointments
+          .filter(
+            (a) => a.date === dateStr && a.status !== AppointmentStatus.CANCELLED
+          )
+          .map((a) => a.time)
+      );
+      const isFull = takenSet.size >= dynamicTimeSlots.length;
 
       days.push({ date: dateStr, day: d, isPast, isFull });
     }
@@ -226,20 +237,40 @@ const BookingForm: React.FC<BookingFormProps> = ({
   }, [currentMonth, existingAppointments, dynamicTimeSlots]);
 
   const availableSlots = useMemo(() => {
-    const takenSlots = existingAppointments
-      .filter(
-        (apt) =>
-          apt.date === formData.date &&
-          apt.status !== AppointmentStatus.COMPLETED &&
-          apt.status !== AppointmentStatus.CANCELLED
-      )
-      .map((apt) => apt.time);
+    const todayStr = getLocalTodayStr();
+    const now = new Date();
+    const nowHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(
+      now.getMinutes()
+    ).padStart(2, '0')}`;
 
-    return dynamicTimeSlots.map((slot) => ({
-      time: slot,
-      isTaken: takenSlots.includes(slot)
-    }));
+    const takenSlots = new Set(
+      existingAppointments
+        .filter(
+          (apt) =>
+            apt.date === formData.date && apt.status !== AppointmentStatus.CANCELLED
+        )
+        .map((apt) => apt.time)
+    );
+
+    return dynamicTimeSlots.map((slot) => {
+      const isBooked = takenSlots.has(slot);
+      const isPastTime = formData.date === todayStr && slot <= nowHHMM;
+      return {
+        time: slot,
+        isBooked,
+        isPastTime,
+        isTaken: isBooked || isPastTime
+      };
+    });
   }, [existingAppointments, formData.date, dynamicTimeSlots]);
+
+  useEffect(() => {
+    if (!formData.time) return;
+    const match = availableSlots.find((s) => s.time === formData.time);
+    if (match?.isTaken) {
+      setFormData((prev) => ({ ...prev, time: '' }));
+    }
+  }, [availableSlots, formData.time]);
 
   const handleCopy = (value: string, label: string) => {
     navigator.clipboard.writeText(value);
@@ -366,6 +397,8 @@ const BookingForm: React.FC<BookingFormProps> = ({
       }));
     } catch (err: any) {
       setError(err.message || 'Ocurrió un error al registrar tu pedido.');
+      setFormData((prev) => ({ ...prev, time: '' }));
+      onRefreshSlots?.().catch(() => undefined);
     } finally {
       setLoading(false);
     }
@@ -651,18 +684,26 @@ const BookingForm: React.FC<BookingFormProps> = ({
                     type="button"
                     disabled={s.isTaken}
                     onClick={() => setFormData({ ...formData, time: s.time })}
-                    className={`py-3 rounded-xl text-xs font-bold transition-all border-2 min-h-[44px] ${
+                    className={`py-2.5 px-2 rounded-xl text-xs font-bold transition-all border-2 min-h-[48px] flex flex-col items-center justify-center ${
                       s.isTaken
-                        ? 'opacity-25 bg-gray-100 cursor-not-allowed'
+                        ? 'opacity-45 bg-brand-50 border-brand-100 text-brand-400 cursor-not-allowed line-through'
                         : formData.time === s.time
                         ? 'bg-brand-900 text-white border-brand-900 shadow-md'
                         : 'bg-white text-brand-800 border-brand-100 hover:border-brand-300'
                     }`}
                   >
-                    {s.time}
+                    <span>{s.time}</span>
+                    {s.isBooked && (
+                      <span className="text-[9px] font-semibold uppercase tracking-wider text-red-500 no-underline">
+                        Reservado
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
+              <p className="text-[11px] text-brand-400 ml-1">
+                Los horarios reservados o confirmados se bloquean automáticamente para evitar cruces.
+              </p>
             </div>
           </div>
         </div>

@@ -68,6 +68,7 @@ const writeLocal = (key: string, value: unknown) => {
 const mapRowToAppointment = (row: any): Appointment => ({
   id: row.id,
   user_id: row.user_id || undefined,
+  clientId: row.client_id || undefined,
   service_id: row.service_id || undefined,
   clientName: row.client_name || row.clientName || 'Cliente',
   clientEmail: row.client_email || undefined,
@@ -91,6 +92,7 @@ const mapRowToAppointment = (row: any): Appointment => ({
 const mapAppointmentToRow = (apt: Appointment) => ({
   id: apt.id,
   user_id: apt.user_id || null,
+  client_id: apt.clientId || null,
   service_id: apt.service_id || null,
   client_name: apt.clientName,
   client_email: apt.clientEmail || null,
@@ -153,6 +155,7 @@ const mapClientToRow = (c: ClientProfile) => ({
 const mapRowToPayment = (row: any): PaymentRecord => ({
   id: row.id,
   appointmentId: row.appointment_id,
+  clientId: row.client_id || undefined,
   clientName: row.client_name,
   clientPhone: row.client_phone,
   clientEmail: row.client_email || undefined,
@@ -175,6 +178,7 @@ const mapRowToPayment = (row: any): PaymentRecord => ({
 const mapPaymentToRow = (pay: PaymentRecord) => ({
   id: pay.id,
   appointment_id: pay.appointmentId,
+  client_id: pay.clientId || null,
   client_name: pay.clientName,
   client_phone: pay.clientPhone,
   client_email: pay.clientEmail || null,
@@ -371,22 +375,74 @@ export const upsertClientInDb = async (client: ClientProfile) => {
 export const createOrderWithPaymentInDb = async (
   appointment: Appointment,
   payment: PaymentRecord
-): Promise<{ savedToSupabase: boolean; error?: string; clientFicha?: ClientProfile }> => {
+): Promise<{
+  savedToSupabase: boolean;
+  conflict?: boolean;
+  error?: string;
+  clientFicha?: ClientProfile;
+}> => {
   const prevApts = readLocal<Appointment[]>(STORAGE_KEY, []);
-  writeLocal(STORAGE_KEY, [appointment, ...prevApts]);
-  const prevPays = readLocal<PaymentRecord[]>(PAYMENTS_KEY, []);
-  writeLocal(PAYMENTS_KEY, [payment, ...prevPays]);
 
-  // Auto-upsert Ficha de Cliente
+  // 1. Verificar disponibilidad en tiempo real en Supabase (todos los estados excepto CANCELADO bloquean el horario)
+  const { data: remoteConflict, error: conflictCheckErr } = await supabase
+    .from('appointments')
+    .select('id, status')
+    .eq('date', appointment.date)
+    .eq('time', appointment.time)
+    .neq('status', AppointmentStatus.CANCELLED)
+    .limit(1);
+
+  if (!conflictCheckErr && remoteConflict && remoteConflict.length > 0) {
+    return {
+      savedToSupabase: false,
+      conflict: true,
+      error:
+        'Este horario ya fue reservado o confirmado. Por favor selecciona otro horario disponible.'
+    };
+  }
+
+  // Si aún faltan tablas en Supabase, validar conflicto contra caché local
+  if (conflictCheckErr && isMissingTableError(conflictCheckErr)) {
+    const localConflict = prevApts.some(
+      (a) =>
+        a.date === appointment.date &&
+        a.time === appointment.time &&
+        a.status !== AppointmentStatus.CANCELLED
+    );
+    if (localConflict) {
+      return {
+        savedToSupabase: false,
+        conflict: true,
+        error:
+          'Este horario ya está ocupado en la agenda. Por favor selecciona otro horario disponible.'
+      };
+    }
+  }
+
+  // 2. Preparar y asegurar Ficha de Clienta (clave foránea client_id)
   const clientId = normalizePhoneId(appointment.phone);
   const existingLocalClients = readLocal<ClientProfile[]>(CLIENTS_KEY, []);
-  const existingLocal = existingLocalClients.find((c) => c.id === clientId);
+  const existingLocal = existingLocalClients.find(
+    (c) =>
+      c.id === clientId ||
+      (appointment.user_id && c.authUserId === appointment.user_id)
+  );
 
-  const { data: existingRemote } = await supabase
+  const { data: existingRemoteByPhone } = await supabase
     .from('clients')
     .select('*')
     .eq('id', clientId)
     .maybeSingle();
+
+  let existingRemote = existingRemoteByPhone;
+  if (!existingRemote && appointment.user_id) {
+    const { data: existingRemoteByAuth } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('auth_user_id', appointment.user_id)
+      .maybeSingle();
+    existingRemote = existingRemoteByAuth;
+  }
 
   const baseClient = existingRemote ? mapRowToClient(existingRemote) : existingLocal;
 
@@ -397,7 +453,8 @@ export const createOrderWithPaymentInDb = async (
     phone: appointment.phone,
     email: appointment.clientEmail || baseClient?.email,
     birthDate: baseClient?.birthDate,
-    preferredService: appointment.service_id || appointment.service || baseClient?.preferredService,
+    preferredService:
+      appointment.service_id || appointment.service || baseClient?.preferredService,
     preferredPayment: appointment.paymentMethod || baseClient?.preferredPayment,
     nailShape: appointment.nailShape || baseClient?.nailShape,
     allergiesNotes: baseClient?.allergiesNotes,
@@ -408,25 +465,79 @@ export const createOrderWithPaymentInDb = async (
     updatedAt: Date.now()
   };
 
-  await upsertClientInDb(clientFicha);
+  // Upsert client ficha first so appointments.client_id foreign key always succeeds
+  await supabase.from('clients').upsert(mapClientToRow(clientFicha), { onConflict: 'id' });
 
+  const linkedAppointment: Appointment = { ...appointment, clientId };
+  const linkedPayment: PaymentRecord = { ...payment, clientId };
+
+  // 3. Insertar reserva con protección atómica contra doble reserva (código PostgreSQL 23505)
   const { error: aptErr } = await supabase
     .from('appointments')
-    .insert(mapAppointmentToRow(appointment));
+    .insert(mapAppointmentToRow(linkedAppointment));
 
   if (aptErr) {
+    const isDuplicateSlot =
+      String(aptErr.code || '') === '23505' ||
+      String(aptErr.message || '').toLowerCase().includes('appointments_unique_active_slot');
+
+    if (isDuplicateSlot) {
+      return {
+        savedToSupabase: false,
+        conflict: true,
+        error:
+          'Este horario acaba de ser reservado por otra clienta. Por favor elige otro horario libre.'
+      };
+    }
+
+    // Fallback local si aún no se creó la tabla en Supabase
+    writeLocal(STORAGE_KEY, [linkedAppointment, ...prevApts]);
+    const prevPays = readLocal<PaymentRecord[]>(PAYMENTS_KEY, []);
+    writeLocal(PAYMENTS_KEY, [linkedPayment, ...prevPays]);
+    await upsertClientInDb(clientFicha);
     return { savedToSupabase: false, error: aptErr.message, clientFicha };
   }
 
+  // Persistir caché local y ficha actualizada tras confirmar el slot en Supabase
+  writeLocal(STORAGE_KEY, [linkedAppointment, ...prevApts]);
+  const prevPays = readLocal<PaymentRecord[]>(PAYMENTS_KEY, []);
+  writeLocal(PAYMENTS_KEY, [linkedPayment, ...prevPays]);
+  writeLocal(
+    CLIENTS_KEY,
+    existingLocalClients.some((c) => c.id === clientFicha.id)
+      ? existingLocalClients.map((c) => (c.id === clientFicha.id ? clientFicha : c))
+      : [clientFicha, ...existingLocalClients]
+  );
+
   const { error: payErr } = await supabase
     .from('payments')
-    .insert(mapPaymentToRow(payment));
+    .insert(mapPaymentToRow(linkedPayment));
 
   if (payErr) {
     return { savedToSupabase: false, error: payErr.message, clientFicha };
   }
 
   return { savedToSupabase: true, clientFicha };
+};
+
+export const subscribeToBookingUpdates = (onChange: () => void): (() => void) => {
+  const channel = supabase
+    .channel('nails-diva-schedule-sync')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'appointments' },
+      () => onChange()
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'payments' },
+      () => onChange()
+    )
+    .subscribe();
+
+  return () => {
+    supabase.removeChannel(channel);
+  };
 };
 
 export const updateAppointmentStatusInDb = async (id: string, status: AppointmentStatus) => {

@@ -167,10 +167,11 @@ create table if not exists public.clients (
   updated_at timestamptz default now()
 );
 
--- 3. Pedidos / Citas
+-- 3. Pedidos / Citas (bloqueo único por fecha y hora activa)
 create table if not exists public.appointments (
   id text primary key,
   user_id text,
+  client_id text references public.clients(id) on delete set null,
   service_id text,
   service text not null,
   client_name text not null,
@@ -195,6 +196,7 @@ create table if not exists public.appointments (
 create table if not exists public.payments (
   id text primary key,
   appointment_id text references public.appointments(id) on delete cascade,
+  client_id text references public.clients(id) on delete set null,
   client_name text not null,
   client_phone text not null,
   client_email text,
@@ -247,6 +249,16 @@ create table if not exists public.app_settings (
   payment_qr_secondary text,
   updated_at timestamptz default now()
 );
+
+-- Migraciones seguras si las tablas ya existían previamente
+alter table public.appointments add column if not exists client_id text references public.clients(id) on delete set null;
+alter table public.appointments add column if not exists nail_shape text;
+alter table public.payments add column if not exists client_id text references public.clients(id) on delete set null;
+
+-- Índice único: impide reservar dos turnos activos (no cancelados) en la misma fecha y hora
+create unique index if not exists appointments_unique_active_slot_idx
+  on public.appointments (date, time)
+  where (status <> 'CANCELADO');
 
 -- Habilitar Row Level Security y políticas para el sitio web
 alter table public.services enable row level security;

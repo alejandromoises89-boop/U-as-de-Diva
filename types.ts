@@ -36,6 +36,7 @@ export enum ServiceType {
 export interface Appointment {
   id: string;
   user_id?: string;
+  clientId?: string;
   service_id?: string;
   clientName: string;
   clientEmail?: string;
@@ -60,6 +61,7 @@ export interface Appointment {
 export interface PaymentRecord {
   id: string;
   appointmentId: string;
+  clientId?: string;
   clientName: string;
   clientPhone: string;
   clientEmail?: string;

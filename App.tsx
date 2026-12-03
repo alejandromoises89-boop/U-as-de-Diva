@@ -57,6 +57,7 @@ import {
   deleteServiceInDb,
   seedDefaultServicesInDb,
   upsertClientInDb,
+  subscribeToBookingUpdates,
   addExpenseInDb,
   deleteExpenseInDb,
   addReviewInDb,
@@ -150,7 +151,14 @@ const App: React.FC = () => {
       }
     });
 
-    return () => subscription.unsubscribe();
+    const unsubscribeRealtime = subscribeToBookingUpdates(() => {
+      fetchAllData();
+    });
+
+    return () => {
+      subscription.unsubscribe();
+      unsubscribeRealtime();
+    };
   }, [fetchAllData]);
 
   const fetchProfile = async (userId: string) => {
@@ -167,10 +175,17 @@ const App: React.FC = () => {
     newAppointment: Appointment,
     newPayment: PaymentRecord
   ) => {
-    const { savedToSupabase, error, clientFicha } = await createOrderWithPaymentInDb(
-      newAppointment,
-      newPayment
-    );
+    const { savedToSupabase, conflict, error, clientFicha } =
+      await createOrderWithPaymentInDb(newAppointment, newPayment);
+
+    if (conflict) {
+      await fetchAllData();
+      const msg =
+        error ||
+        'Ese horario acaba de ser reservado. Por favor selecciona otro disponible.';
+      addToast(msg, 'error');
+      throw new Error(msg);
+    }
 
     if (clientFicha) {
       setClients((prev) => {
@@ -181,9 +196,16 @@ const App: React.FC = () => {
       });
     }
 
-    setAppointments((prev) => [newAppointment, ...prev]);
-    setPayments((prev) => [newPayment, ...prev]);
-    setLastAppointment(newAppointment);
+    const linkedAppointment: Appointment = clientFicha
+      ? { ...newAppointment, clientId: clientFicha.id }
+      : newAppointment;
+    const linkedPayment: PaymentRecord = clientFicha
+      ? { ...newPayment, clientId: clientFicha.id }
+      : newPayment;
+
+    setAppointments((prev) => [linkedAppointment, ...prev]);
+    setPayments((prev) => [linkedPayment, ...prev]);
+    setLastAppointment(linkedAppointment);
     setCurrentView('success');
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
@@ -511,6 +533,7 @@ const App: React.FC = () => {
               <BookingForm
                 catalog={catalog}
                 onCreateOrder={handleCreateOrder}
+                onRefreshSlots={fetchAllData}
                 preSelectedService={preSelectedService}
                 existingAppointments={appointments}
                 clients={clients}
