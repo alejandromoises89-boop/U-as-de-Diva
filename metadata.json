@@ -1,5 +1,5 @@
 {
-  "name": "Nails by Diva",
-  "description": "Premium automated booking system for luxury nail services featuring appointment management and client scheduling.",
+  "name": "Nails by Diva Premium",
+  "description": "Luxury automated booking system with Supabase backend, Stripe payments, and real-time appointment management.",
   "requestFramePermissions": []
 }

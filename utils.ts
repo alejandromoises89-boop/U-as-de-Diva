@@ -45,29 +45,39 @@ export const generateTimeSlots = (interval: 60 | 90 = 90): string[] => {
   return slots;
 };
 
+/**
+ * Sincroniza una cita con Google Sheets mediante un Webhook de Apps Script.
+ * Se utiliza 'no-cors' para evitar errores de preflight y asegurar el envío a Google Macros.
+ */
 export const syncToGoogleSheets = async (webhookUrl: string, appointment: Appointment): Promise<boolean> => {
-  if (!webhookUrl) return false;
+  if (!webhookUrl || !webhookUrl.startsWith('http')) return false;
   
   try {
-    const response = await fetch(webhookUrl, {
+    const payload = {
+      id: appointment.id,
+      clientName: appointment.clientName,
+      phone: appointment.phone,
+      service: appointment.service,
+      date: appointment.date,
+      time: appointment.time,
+      amount: appointment.amount || 0,
+      paymentMethod: appointment.paymentMethod,
+      status: appointment.status,
+      timestamp: new Date().toLocaleString('es-PY')
+    };
+
+    // Usar 'text/plain' con 'no-cors' es la forma más efectiva de enviar datos
+    // a Google Apps Script sin disparar errores de seguridad del navegador.
+    await fetch(webhookUrl, {
       method: 'POST',
       mode: 'no-cors',
+      cache: 'no-cache',
       headers: {
-        'Content-Type': 'application/json',
+        'Content-Type': 'text/plain;charset=utf-8',
       },
-      body: JSON.stringify({
-        id: appointment.id,
-        clientName: appointment.clientName,
-        phone: appointment.phone,
-        service: appointment.service,
-        date: appointment.date,
-        time: appointment.time,
-        amount: appointment.amount,
-        paymentMethod: appointment.paymentMethod,
-        status: appointment.status,
-        timestamp: new Date(appointment.createdAt).toLocaleString()
-      }),
+      body: JSON.stringify(payload),
     });
+    
     return true; 
   } catch (error) {
     console.error('Error syncing to Google Sheets:', error);
@@ -75,110 +85,21 @@ export const syncToGoogleSheets = async (webhookUrl: string, appointment: Appoin
   }
 };
 
-export const exportToCSV = (data: any[], filename: string) => {
-  if (data.length === 0) return;
-  const headers = Object.keys(data[0]);
-  const csvContent = [
-    headers.join(','),
-    ...data.map(row => headers.map(header => {
-      const cell = row[header] === undefined || row[header] === null ? '' : row[header];
-      return JSON.stringify(cell);
-    }).join(','))
-  ].join('\n');
-
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-  const link = document.createElement('a');
-  const url = URL.createObjectURL(blob);
-  link.setAttribute('href', url);
-  link.setAttribute('download', `${filename}.csv`);
-  link.style.visibility = 'hidden';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-};
-
-export const exportToPDF = (
-  incomeData: Appointment[],
-  expenseData: Expense[],
-  startDate: string,
-  endDate: string,
-  stats: { income: number; expenses: number; net: number }
-) => {
-  const doc = new jsPDF();
-  const title = `Reporte Financiero Diva: ${startDate} al ${endDate}`;
-  
-  doc.setFontSize(18);
-  doc.text('NAILS by Diva - Reporte de Auditoria', 14, 20);
-  
-  doc.setFontSize(12);
-  doc.text(title, 14, 30);
-  
-  doc.setFontSize(10);
-  doc.text(`Ingresos Totales: ${formatCurrency(stats.income)}`, 14, 40);
-  doc.text(`Egresos Totales: ${formatCurrency(stats.expenses)}`, 14, 46);
-  doc.text(`Utilidad Neta: ${formatCurrency(stats.net)}`, 14, 52);
-
-  let currentY = 60;
-
-  // Table of Incomes
-  doc.setFontSize(14);
-  doc.text('Detalle de Ingresos (Citas Completadas)', 14, currentY);
-  (doc as any).autoTable({
-    startY: currentY + 5,
-    head: [['Fecha', 'Cliente', 'Servicio', 'Monto']],
-    body: incomeData.map(a => [a.date, a.clientName, a.service, formatCurrency(a.amount || 0)]),
-  });
-
-  currentY = (doc as any).lastAutoTable.finalY + 15;
-
-  // Table of Expenses
-  doc.text('Detalle de Egresos', 14, currentY);
-  (doc as any).autoTable({
-    startY: currentY + 5,
-    head: [['Fecha', 'Proveedor', 'Concepto', 'Monto']],
-    body: expenseData.map(e => [e.date, e.provider || '-', e.description, formatCurrency(e.amount)]),
-  });
-
-  doc.save(`Auditoria_Diva_${startDate}_${endDate}.pdf`);
-};
-
-export const generateGoogleCalendarLink = (apt: Appointment, interval: number = 90): string => {
-  const dateFormatted = apt.date.replace(/-/g, '');
-  const timeFormatted = apt.time.replace(/:/g, '');
-  const startDateTime = `${dateFormatted}T${timeFormatted}00`;
-  
-  const [hours, minutes] = apt.time.split(':').map(Number);
-  const totalMinutes = hours * 60 + minutes + interval;
-  const endH = Math.floor(totalMinutes / 60);
-  const endM = totalMinutes % 60;
-  
-  const endHStr = endH.toString().padStart(2, '0');
-  const endMStr = endM.toString().padStart(2, '0');
-  const endStr = `${dateFormatted}T${endHStr}${endMStr}00`;
-
-  const title = encodeURIComponent(`💅 Cita Nails: ${apt.service}`);
-  const details = encodeURIComponent(`Turno para ${apt.service} en Nails by Diva. Reserva: #${apt.id}`);
-  
-  return `https://www.google.com/calendar/render?action=TEMPLATE&text=${title}&dates=${startDateTime}/${endStr}&details=${details}`;
-};
-
 export const generateWhatsAppLink = (apt: Appointment, isReminder: boolean = false, overrideStatus?: AppointmentStatus): string => {
   let text = "";
   const status = overrideStatus || apt.status;
 
   if (status === AppointmentStatus.CONFIRMED) {
-    text = `✨ *¡CITA CONFIRMADA!* ✨\n\nHola ${apt.clientName}! Hemos verificado tu pago y tu turno está oficialmente agendado.\n\n🆔 *Reserva:* #${apt.id}\n💅 *Servicio:* ${apt.service}\n📅 *Fecha:* ${formatDate(apt.date)}\n⏰ *Hora:* ${apt.time} hs\n\n¡Nos vemos pronto! 🌸`;
+    text = `✅ *¡TU PAGO HA SIDO CONFIRMADO!* ✅\n\nHola ${apt.clientName}! Hemos validado tu reserva #${apt.id}.\n\n💅 *Servicio:* ${apt.service}\n📅 *Fecha:* ${formatDate(apt.date)}\n⏰ *Hora:* ${apt.time} hs\n\n📍 *Lugar:* Avenida Colón, Ciudad del Este.\n\n¡Prepárate para brillar! 🌸`;
   } else if (status === AppointmentStatus.COMPLETED) {
-    text = `🌸 *¡GRACIAS POR TU VISITA!* 🌸\n\nHola ${apt.clientName}! Fue un gusto atenderte hoy. Tus uñas quedaron fabulosas ✨. Esperamos verte pronto para tu mantenimiento!\n\nNo olvides dejarnos tu reseña en la web 💖`;
+    text = `🌸 *¡GRACIAS POR TU VISITA!* 🌸\n\nHola ${apt.clientName}! Tus uñas quedaron increíbles ✨. ¡Vuelve pronto!\n\nNo olvides calificarnos en nuestra web 💖`;
   } else if (status === AppointmentStatus.IN_REVIEW) {
-    text = `🧐 *PAGO EN REVISIÓN* 🧐\n\nHola ${apt.clientName}! Hemos recibido tu comprobante de pago para la reserva #${apt.id}. Lo estamos verificando y te confirmaremos en breve ✨.`;
-  } else if (isReminder) {
-    text = `Hola ${apt.clientName}! Te recordamos tu cita de ${apt.service} para hoy a las ${apt.time}hs. ✨ Te esperamos!`;
+    text = `🧐 *PAGO EN REVISIÓN* 🧐\n\nHola ${apt.clientName}! Estamos verificando el comprobante de tu reserva #${apt.id}. Te avisaremos en cuanto el sistema lo confirme ✨.`;
   } else {
-    text = `👋 Hola Diva! Hice una reserva.\n🆔 *Reserva:* #${apt.id}\n👤 *Cliente:* ${apt.clientName}\n💅 *Servicio:* ${apt.service}\n📅 *Fecha:* ${apt.date}\n⏰ *Hora:* ${apt.time} hs\n💰 *Pago:* ${apt.paymentMethod}`;
+    text = `👋 ¡Hola Diva! Acabo de reservar un turno.\n\n🆔 *Orden:* #${apt.id}\n👤 *Cliente:* ${apt.clientName}\n💅 *Servicio:* ${apt.service}\n📅 *Fecha:* ${apt.date}\n⏰ *Hora:* ${apt.time} hs\n💰 *Pago:* ${apt.paymentMethod}\n\nEspero tu respuesta ✨`;
   }
 
-  const useClientPhone = status === AppointmentStatus.CONFIRMED || status === AppointmentStatus.COMPLETED || status === AppointmentStatus.IN_REVIEW || isReminder;
+  const useClientPhone = status === AppointmentStatus.CONFIRMED || status === AppointmentStatus.COMPLETED || status === AppointmentStatus.IN_REVIEW;
   const phone = useClientPhone ? apt.phone : BUSINESS_PHONE;
   return `https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(text)}`;
 };
@@ -203,4 +124,47 @@ export const compressImage = (file: File): Promise<string> => {
     };
     reader.onerror = reject;
   });
+};
+
+export const exportToPDF = (
+  incomeData: Appointment[],
+  expenseData: Expense[],
+  startDate: string,
+  endDate: string,
+  stats: { income: number; expenses: number; net: number }
+) => {
+  const doc = new jsPDF();
+  doc.setFillColor(44, 36, 27);
+  doc.rect(0, 0, 210, 40, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(22);
+  doc.text('NAILS by Diva', 14, 25);
+  doc.setFontSize(10);
+  doc.text('REPORTE FINANCIERO', 14, 33);
+  
+  doc.setTextColor(44, 36, 27);
+  doc.setFontSize(12);
+  doc.text(`Periodo: ${startDate} al ${endDate}`, 14, 50);
+  
+  doc.setDrawColor(212, 175, 55);
+  doc.rect(14, 55, 182, 35);
+  doc.text(`INGRESOS: ${formatCurrency(stats.income)}`, 20, 65);
+  doc.text(`EGRESOS: ${formatCurrency(stats.expenses)}`, 20, 75);
+  doc.text(`NETO: ${formatCurrency(stats.net)}`, 20, 85);
+  
+  (doc as any).autoTable({
+    startY: 100,
+    head: [['Fecha', 'Cliente', 'Servicio', 'Monto']],
+    body: incomeData.map(a => [a.date, a.clientName, a.service, formatCurrency(a.amount || 0)]),
+    headStyles: { fillColor: [44, 36, 27] }
+  });
+  
+  (doc as any).autoTable({
+    startY: (doc as any).lastAutoTable.finalY + 15,
+    head: [['Fecha', 'Concepto', 'Monto']],
+    body: expenseData.map(e => [e.date, e.description, formatCurrency(e.amount)]),
+    headStyles: { fillColor: [212, 175, 55] }
+  });
+  
+  doc.save(`Auditoria_NailsDiva_${startDate}.pdf`);
 };

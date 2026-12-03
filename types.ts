@@ -1,15 +1,25 @@
 
 export enum PaymentMethod {
-  CASH = "Efectivo",
   TRANSFER = "Transferencia",
-  PIX = "Pix"
+  PIX = "Pix",
+  CASH = "Efectivo",
+  CARD = "Tarjeta"
+}
+
+export enum PaymentStatus {
+  PENDING = "PENDIENTE",
+  IN_REVIEW = "EN REVISIÓN",
+  PAID = "PAGADO",
+  PARTIAL = "PAGO PARCIAL",
+  REFUNDED = "REEMBOLSADO"
 }
 
 export enum AppointmentStatus {
   PENDING = "PENDIENTE",
   IN_REVIEW = "EN REVISIÓN",
   CONFIRMED = "CONFIRMADO",
-  COMPLETED = "COMPLETADO"
+  COMPLETED = "COMPLETADO",
+  CANCELLED = "CANCELADO"
 }
 
 export enum ServiceType {
@@ -25,18 +35,73 @@ export enum ServiceType {
 
 export interface Appointment {
   id: string;
+  user_id?: string;
+  service_id?: string;
   clientName: string;
+  clientEmail?: string;
   date: string; // YYYY-MM-DD
   time: string; // HH:MM
   service: string; 
   paymentMethod: PaymentMethod;
+  paymentStatus?: PaymentStatus;
+  paymentReference?: string;
+  payerName?: string;
   phone: string;
   status: AppointmentStatus;
   createdAt: number;
   amount?: number;
+  amountPaid?: number;
   paymentProof?: string; 
   thankYouSent?: boolean;
   notes?: string; 
+  nailShape?: string;
+}
+
+export interface PaymentRecord {
+  id: string;
+  appointmentId: string;
+  clientName: string;
+  clientPhone: string;
+  clientEmail?: string;
+  serviceId?: string;
+  serviceTitle: string;
+  paymentMethod: PaymentMethod;
+  paymentStatus: PaymentStatus;
+  totalAmount: number;
+  paidAmount: number;
+  currency: string;
+  payerName?: string;
+  referenceNumber?: string;
+  bankName?: string;
+  proofUrl?: string;
+  notes?: string;
+  paidAt?: string;
+  createdAt: number;
+}
+
+export interface ClientProfile {
+  id: string;
+  authUserId?: string;
+  fullName: string;
+  phone: string;
+  email?: string;
+  birthDate?: string;
+  preferredService?: string;
+  preferredPayment?: PaymentMethod;
+  nailShape?: string;
+  allergiesNotes?: string;
+  totalVisits: number;
+  totalSpent: number;
+  lastVisit?: string;
+  createdAt: number;
+  updatedAt?: number;
+}
+
+export interface Profile {
+  id: string;
+  full_name: string;
+  role: 'admin' | 'client';
+  phone?: string;
 }
 
 export interface FavoriteBooking {
@@ -75,13 +140,20 @@ export interface CatalogItem {
   price: number;
   description: string;
   image: string;
+  durationMinutes?: number;
+  active?: boolean;
+  sortOrder?: number;
 }
 
 export interface AppSettings {
   paymentQr?: string; 
   paymentQrSecondary?: string; 
-  slotInterval?: 60 | 90; 
-  googleSheetWebhookUrl?: string; // URL de Google Apps Script
+  slotInterval: 60 | 90; 
+  googleSheetWebhookUrl?: string; 
+  googleSheetViewUrl?: string;
+  businessPhone?: string;
+  bankFamiliarAccount?: string;
+  bankUenoAlias?: string;
 }
 
 export interface ToastNotification {
@@ -94,4 +166,13 @@ export interface FinancialStats {
   income: number;
   expenses: number;
   net: number;
+}
+
+export interface DatabaseStatus {
+  connected: boolean;
+  schemaReady: boolean;
+  missingTables: string[];
+  projectRef: string;
+  lastChecked: number;
+  error?: string;
 }

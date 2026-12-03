@@ -3,8 +3,18 @@
 <html lang="es">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Nails by Diva | Premium Booking</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Nails by Diva Premium</title>
+    <meta name="description" content="Luxury automated booking system with Supabase backend, payments, and real-time appointment management." />
+    <meta property="og:title" content="Nails by Diva Premium" />
+    <meta property="og:description" content="Reserva tus servicios de manicura, soft gel, esculpidas y spa de manos en Nails by Diva." />
+    <meta name="theme-color" content="#2C241B" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Nails Diva" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -20,12 +30,12 @@
                 600: '#AA8C2C',
               },
               brand: {
-                50: '#FAF9F6',  // Fondo Principal (Off-white)
-                100: '#F4F1EA', // Fondo Secundario
-                200: '#EADFD0', // Beige Logo (Primary)
-                300: '#DCC8B3', // Beige Oscuro (Borders)
-                800: '#5D534A', // Texto Secundario
-                900: '#2C241B', // Texto Principal (Dark Brown/Black)
+                50: '#FAF9F6',
+                100: '#F4F1EA',
+                200: '#EADFD0',
+                300: '#DCC8B3',
+                800: '#5D534A',
+                900: '#2C241B',
               }
             },
             fontFamily: {
@@ -35,16 +45,11 @@
             },
             animation: {
               'bounce-subtle': 'bounce-subtle 2s infinite',
-              'shimmer': 'shimmer 2s infinite linear',
             },
             keyframes: {
               'bounce-subtle': {
                 '0%, 100%': { transform: 'translateY(0)' },
                 '50%': { transform: 'translateY(-4px)' },
-              },
-              'shimmer': {
-                '0%': { transform: 'translateX(-100%)' },
-                '100%': { transform: 'translateX(100%)' },
               }
             }
           }
@@ -62,6 +67,10 @@
       
       html {
         scroll-behavior: smooth;
+      }
+
+      .pb-safe {
+        padding-bottom: env(safe-area-inset-bottom, 0px);
       }
 
       ::-webkit-scrollbar {
@@ -96,47 +105,16 @@
       }
 
       .premium-card {
-        transition: all 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.25s cubic-bezier(0.16, 1, 0.3, 1);
       }
       .premium-card:hover {
-        transform: translateY(-4px);
-        box-shadow: 0 20px 40px -15px rgba(44, 36, 27, 0.1);
-      }
-
-      .shimmer {
-        position: relative;
-        overflow: hidden;
-      }
-      .shimmer::after {
-        content: "";
-        position: absolute;
-        top: 0;
-        left: 0;
-        width: 100%;
-        height: 100%;
-        background: linear-gradient(
-          90deg,
-          transparent,
-          rgba(255, 255, 255, 0.6),
-          transparent
-        );
-        animation: shimmer 2s infinite;
+        transform: translateY(-2px);
+        box-shadow: 0 20px 40px -15px rgba(44, 36, 27, 0.12);
       }
     </style>
-  <script type="importmap">
-{
-  "imports": {
-    "lucide-react": "https://esm.sh/lucide-react@^0.562.0",
-    "react/": "https://esm.sh/react@^19.2.3/",
-    "react": "https://esm.sh/react@^19.2.3",
-    "react-dom/": "https://esm.sh/react-dom@^19.2.3/",
-    "jspdf": "https://esm.sh/jspdf@^2.5.1",
-    "jspdf-autotable": "https://esm.sh/jspdf-autotable@^3.8.2"
-  }
-}
-</script>
-</head>
+  </head>
   <body>
     <div id="root"></div>
+    <script type="module" src="/index.tsx"></script>
   </body>
 </html>
