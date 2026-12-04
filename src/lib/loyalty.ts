@@ -51,6 +51,8 @@ export interface ClientLoyaltySummary {
   nextReward: LoyaltyRewardTier | null;
   progressToNextReward: number;
   firstRedemptionReady: boolean;
+  canjeCompletadoActive: boolean;
+  lastRedemptionAt?: number;
   activeVouchers: LoyaltyVoucher[];
   usedVouchers: LoyaltyVoucher[];
   serviceBreakdown: ServiceLoyaltyStatus[];
@@ -191,22 +193,22 @@ export const computeClientLoyaltySummary = (
   const globalManual = Number(globalCycle?.manualPoints || 0);
   const availablePoints = Math.max(0, totalAutoFromServices + globalManual);
 
-  const lifetimeAutoEarned = completedAppointments.reduce(
-    (sum, a) => sum + calculatePointsForServiceAmount(a.amount || 0),
-    0
-  );
-  const earnedPoints = Math.max(lifetimeAutoEarned, availablePoints);
-
-  const pendingPoints = pendingAppointments.reduce(
-    (sum, a) => sum + calculatePointsForServiceAmount(a.amount || 0),
-    0
-  );
-
   const vouchers = Array.isArray(client?.loyaltyVouchers) ? client.loyaltyVouchers : [];
   const redeemedFromVouchers = vouchers.reduce((sum, v) => sum + (v.pointsCost || 0), 0);
   const redeemedPoints = Math.max(
     Number(client?.loyaltyPointsRedeemed || 0),
     redeemedFromVouchers
+  );
+
+  const lifetimeAutoEarned = completedAppointments.reduce(
+    (sum, a) => sum + calculatePointsForServiceAmount(a.amount || 0),
+    0
+  );
+  const earnedPoints = Math.max(lifetimeAutoEarned, availablePoints + redeemedPoints);
+
+  const pendingPoints = pendingAppointments.reduce(
+    (sum, a) => sum + calculatePointsForServiceAmount(a.amount || 0),
+    0
   );
 
   const totalRedeemedCycles =
@@ -227,6 +229,17 @@ export const computeClientLoyaltySummary = (
 
   const activeVouchers = vouchers.filter((v) => !v.used && v.status !== 'CANJEADO');
   const usedVouchers = vouchers.filter((v) => Boolean(v.used) || v.status === 'CANJEADO');
+
+  const candidateTimestamps = [
+    globalCycle?.lastRedeemedAt,
+    ...Object.values(cycles).map((c) => c.lastRedeemedAt),
+    ...usedVouchers.map((v) => v.usedAt || v.createdAt)
+  ].filter((t): t is number => typeof t === 'number' && Number.isFinite(t) && t > 0);
+
+  const lastRedemptionAt =
+    candidateTimestamps.length > 0 ? Math.max(...candidateTimestamps) : undefined;
+
+  const canjeCompletadoActive = globalCycle?.lastStatus === 'CANJEADO';
 
   const earnedEntries: LoyaltyHistoryEntry[] = completedAppointments.map((a) => ({
     id: `EARN-${a.id}`,
@@ -275,6 +288,8 @@ export const computeClientLoyaltySummary = (
     nextReward,
     progressToNextReward,
     firstRedemptionReady,
+    canjeCompletadoActive,
+    lastRedemptionAt,
     activeVouchers,
     usedVouchers,
     serviceBreakdown,
@@ -510,3 +525,193 @@ export const adminRedeemAndResetClientAccount = (
     updatedAt: Date.now()
   };
 };
+
+export const freezeClientLoyaltySnapshot = (
+  client: Partial<ClientProfile> & Pick<ClientProfile, 'id' | 'fullName' | 'phone'>,
+  clientAppointments: Appointment[],
+  catalog?: Record<string, CatalogItem>
+): ClientProfile => {
+  const summary = computeClientLoyaltySummary(client, clientAppointments, catalog);
+  const cycles: Record<string, LoyaltyServiceCycle> = {
+    ...(client.loyaltyServiceCycles || {})
+  };
+
+  summary.serviceBreakdown.forEach((row) => {
+    const prev = cycles[row.serviceKey];
+    cycles[row.serviceKey] = {
+      serviceKey: row.serviceKey,
+      serviceTitle: row.serviceTitle,
+      manualPoints: row.currentPoints,
+      redeemedCycles: prev?.redeemedCycles ?? row.redeemedCycles,
+      lastRedeemedAt: prev?.lastRedeemedAt ?? row.lastRedeemedAt,
+      lastStatus: prev?.lastStatus || row.status,
+      archivedAppointmentIds: []
+    };
+  });
+
+  const prevGlobal = cycles[GLOBAL_LOYALTY_KEY];
+  if (prevGlobal) {
+    cycles[GLOBAL_LOYALTY_KEY] = {
+      ...prevGlobal,
+      archivedAppointmentIds: []
+    };
+  }
+
+  return {
+    totalVisits: client.totalVisits ?? 0,
+    totalSpent: client.totalSpent ?? 0,
+    createdAt: client.createdAt ?? Date.now(),
+    ...client,
+    loyaltyPoints: summary.availablePoints,
+    loyaltyPointsRedeemed: summary.redeemedPoints,
+    loyaltyVouchers: client.loyaltyVouchers || [],
+    loyaltyServiceCycles: cycles,
+    updatedAt: Date.now()
+  };
+};
+
+export const adminToggleCanjeCompletado = (
+  client: ClientProfile,
+  clientAppointments: Appointment[],
+  activate: boolean,
+  catalog?: Record<string, CatalogItem>
+): {
+  updatedClient: ClientProfile;
+  deductedPoints: number;
+  redemptionDateStr: string;
+  changed: boolean;
+} => {
+  const summary = computeClientLoyaltySummary(client, clientAppointments, catalog);
+  const now = Date.now();
+  const redemptionDateStr = new Date(now).toLocaleDateString('es-ES', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  });
+
+  const cycles: Record<string, LoyaltyServiceCycle> = {
+    ...(client.loyaltyServiceCycles || {})
+  };
+  const prevGlobal = cycles[GLOBAL_LOYALTY_KEY] || {
+    serviceKey: GLOBAL_LOYALTY_KEY,
+    serviceTitle: 'Cuenta Global',
+    manualPoints: 0,
+    redeemedCycles: 0,
+    archivedAppointmentIds: []
+  };
+
+  if (!activate) {
+    cycles[GLOBAL_LOYALTY_KEY] = {
+      ...prevGlobal,
+      lastStatus:
+        summary.availablePoints >= LOYALTY_FIRST_REDEMPTION_POINTS
+          ? 'LISTO_CANJE'
+          : 'ACUMULANDO'
+    };
+
+    return {
+      updatedClient: {
+        ...client,
+        loyaltyServiceCycles: cycles,
+        updatedAt: now
+      },
+      deductedPoints: 0,
+      redemptionDateStr: summary.lastRedemptionAt
+        ? new Date(summary.lastRedemptionAt).toLocaleDateString('es-ES', {
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric'
+          })
+        : redemptionDateStr,
+      changed: true
+    };
+  }
+
+  const pointsToDeduct =
+    summary.availablePoints >= LOYALTY_FIRST_REDEMPTION_POINTS
+      ? LOYALTY_FIRST_REDEMPTION_POINTS
+      : Math.max(0, summary.availablePoints);
+  const remainder = Math.max(0, summary.availablePoints - pointsToDeduct);
+
+  if (remainder === 0) {
+    const allCompletedIds = clientAppointments
+      .filter((a) => a.status === AppointmentStatus.COMPLETED)
+      .map((a) => a.id);
+
+    summary.serviceBreakdown.forEach((row) => {
+      const prev = cycles[row.serviceKey];
+      const svcCompletedIds = clientAppointments
+        .filter(
+          (a) =>
+            a.status === AppointmentStatus.COMPLETED &&
+            (a.service_id || a.service || 'Servicio') === row.serviceKey
+        )
+        .map((a) => a.id);
+
+      cycles[row.serviceKey] = {
+        serviceKey: row.serviceKey,
+        serviceTitle: row.serviceTitle,
+        manualPoints: 0,
+        redeemedCycles: (prev?.redeemedCycles || 0) + (row.currentPoints > 0 ? 1 : 0),
+        lastRedeemedAt: now,
+        lastStatus: 'CANJEADO',
+        archivedAppointmentIds: Array.from(
+          new Set([...(prev?.archivedAppointmentIds || []), ...svcCompletedIds])
+        )
+      };
+    });
+
+    cycles[GLOBAL_LOYALTY_KEY] = {
+      serviceKey: GLOBAL_LOYALTY_KEY,
+      serviceTitle: 'Cuenta Global',
+      manualPoints: 0,
+      redeemedCycles: (prevGlobal.redeemedCycles || 0) + 1,
+      lastRedeemedAt: now,
+      lastStatus: 'CANJEADO',
+      archivedAppointmentIds: Array.from(
+        new Set([...(prevGlobal.archivedAppointmentIds || []), ...allCompletedIds])
+      )
+    };
+  } else {
+    const servicePointsSum = summary.serviceBreakdown.reduce(
+      (sum, row) => sum + row.currentPoints,
+      0
+    );
+    cycles[GLOBAL_LOYALTY_KEY] = {
+      ...prevGlobal,
+      manualPoints: remainder - servicePointsSum,
+      redeemedCycles: (prevGlobal.redeemedCycles || 0) + 1,
+      lastRedeemedAt: now,
+      lastStatus: 'CANJEADO'
+    };
+  }
+
+  const redeemedVoucher: LoyaltyVoucher = {
+    code: `CANJ-${generateId().slice(0, 5)}`,
+    label: `Canje Completado (${redemptionDateStr})`,
+    serviceTitle: 'Cuenta General',
+    pointsCost: pointsToDeduct,
+    discountAmount: 20000,
+    status: 'CANJEADO',
+    createdAt: now,
+    used: true,
+    usedAt: now
+  };
+
+  const updatedClient: ClientProfile = {
+    ...client,
+    loyaltyPoints: remainder,
+    loyaltyPointsRedeemed: (client.loyaltyPointsRedeemed || 0) + pointsToDeduct,
+    loyaltyVouchers: [redeemedVoucher, ...(client.loyaltyVouchers || [])],
+    loyaltyServiceCycles: cycles,
+    updatedAt: now
+  };
+
+  return {
+    updatedClient,
+    deductedPoints: pointsToDeduct,
+    redemptionDateStr,
+    changed: true
+  };
+};
+

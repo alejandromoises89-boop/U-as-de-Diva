@@ -80,7 +80,9 @@ import {
   adminAdjustClientGlobalPoints,
   adminAdjustServicePoints,
   adminRedeemAndResetService,
-  adminRedeemAndResetClientAccount
+  adminRedeemAndResetClientAccount,
+  freezeClientLoyaltySnapshot,
+  adminToggleCanjeCompletado
 } from '../src/lib/loyalty';
 import { phonesMatch } from '../src/lib/supabaseMessaging';
 
@@ -107,6 +109,11 @@ interface AdminPanelProps {
   onSaveClient?: (client: ClientProfile) => Promise<void>;
   onAdminLoyaltyUpdate?: (client: ClientProfile, canjeLabel?: string) => Promise<void> | void;
   onDeletePayment?: (paymentId: string) => Promise<void> | void;
+  onClearTestAppointments?: (
+    clientId: string,
+    clientPhone: string,
+    preservedClient: ClientProfile
+  ) => Promise<void> | void;
   onDeleteClientHistory?: (clientId: string, clientPhone: string) => Promise<void> | void;
   onDeleteClientProfile?: (clientId: string, clientPhone: string) => Promise<void> | void;
   onDeleteStaffHistory?: (staffId: string, staffName?: string) => Promise<void> | void;
@@ -150,6 +157,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   onSaveClient,
   onAdminLoyaltyUpdate,
   onDeletePayment,
+  onClearTestAppointments,
   onDeleteClientHistory,
   onDeleteClientProfile,
   onDeleteStaffHistory,
@@ -194,6 +202,9 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     null
   );
   const [confirmClearClientHistoryId, setConfirmClearClientHistoryId] = useState<string | null>(
+    null
+  );
+  const [confirmClearTestAptsClientId, setConfirmClearTestAptsClientId] = useState<string | null>(
     null
   );
   const [confirmDeleteClientProfileId, setConfirmDeleteClientProfileId] = useState<string | null>(
@@ -1208,6 +1219,68 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                             Nota técnica: "{client.allergiesNotes}"
                           </p>
                         )}
+
+                        {/* INTERRUPTOR DE CANJE COMPLETADO EN FICHA */}
+                        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl bg-brand-50 border border-brand-200">
+                          <div className="min-w-0">
+                            <span className="text-xs font-bold text-brand-900 block">
+                              Canje completado
+                            </span>
+                            <span className="text-[11px] text-brand-400 font-mono tabular-nums block truncate">
+                              {loyalty.lastRedemptionAt
+                                ? `Fecha del canje: ${new Date(
+                                    loyalty.lastRedemptionAt
+                                  ).toLocaleDateString('es-ES', {
+                                    day: '2-digit',
+                                    month: '2-digit',
+                                    year: 'numeric'
+                                  })}`
+                                : loyalty.availablePoints > 0
+                                ? `Descuenta hasta ${Math.min(
+                                    loyalty.availablePoints,
+                                    LOYALTY_FIRST_REDEMPTION_POINTS
+                                  )} pts al activar`
+                                : 'Sin canjes registrados'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={loyalty.canjeCompletadoActive}
+                            aria-label={`Canje completado para ${client.fullName}`}
+                            onClick={async () => {
+                              const nextActivate = !loyalty.canjeCompletadoActive;
+                              const { updatedClient, deductedPoints, redemptionDateStr } =
+                                adminToggleCanjeCompletado(
+                                  client,
+                                  clientApts,
+                                  nextActivate,
+                                  catalog
+                                );
+                              if (onAdminLoyaltyUpdate) {
+                                await onAdminLoyaltyUpdate(
+                                  updatedClient,
+                                  nextActivate
+                                    ? `Canje completado (${redemptionDateStr}): se descontaron ${deductedPoints} pts de tu total.`
+                                    : undefined
+                                );
+                              } else if (onSaveClient) {
+                                await onSaveClient(updatedClient);
+                              }
+                            }}
+                            className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-brand-900/30 ${
+                              loyalty.canjeCompletadoActive ? 'bg-green-600' : 'bg-brand-200'
+                            }`}
+                          >
+                            <span
+                              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                                loyalty.canjeCompletadoActive
+                                  ? 'translate-x-5'
+                                  : 'translate-x-0.5'
+                              }`}
+                            />
+                          </button>
+                        </div>
                       </div>
 
                       <div className="flex flex-wrap gap-2 pt-2 border-t border-brand-100">
@@ -1228,11 +1301,56 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                         >
                           <Award className="w-3.5 h-3.5" /> Puntos
                         </button>
+                        {onClearTestAppointments &&
+                          clientApts.length > 0 &&
+                          (confirmClearTestAptsClientId === client.id ? (
+                            <div className="w-full flex items-center gap-2 bg-amber-50 border border-amber-300 p-2.5 rounded-xl">
+                              <span className="text-[11px] text-amber-950 font-medium flex-1">
+                                ¿Limpiar solo las {clientApts.length} cita(s)? Perfil y puntos quedan intactos.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const preserved = freezeClientLoyaltySnapshot(
+                                    client,
+                                    clientApts,
+                                    catalog
+                                  );
+                                  await onClearTestAppointments(
+                                    client.id,
+                                    client.phone,
+                                    preserved
+                                  );
+                                  setConfirmClearTestAptsClientId(null);
+                                }}
+                                className="px-3 py-1.5 bg-red-600 text-white rounded-lg text-[10px] font-black uppercase"
+                              >
+                                Confirmar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmClearTestAptsClientId(null)}
+                                className="px-2.5 py-1.5 bg-white border border-brand-200 text-brand-800 rounded-lg text-[10px] font-bold"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearTestAptsClientId(client.id)}
+                              className="py-2.5 px-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-[10px] font-black uppercase tracking-wider hover:bg-amber-100 transition-colors flex items-center justify-center gap-1.5"
+                              title="Eliminar solo citas de prueba conservando perfil y puntos"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" /> Limpiar Historial de Pruebas
+                            </button>
+                          ))}
                         <button
                           type="button"
                           onClick={() => {
                             setInspectingClientHistory(client);
                             setConfirmClearClientHistoryId(null);
+                            setConfirmClearTestAptsClientId(null);
                             setConfirmDeleteClientProfileId(null);
                             setConfirmDeleteAptId(null);
                           }}
@@ -3052,6 +3170,38 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-brand-100">
+                {onClearTestAppointments &&
+                  clientApts.length > 0 &&
+                  (confirmClearTestAptsClientId === liveClient.id ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const preserved = freezeClientLoyaltySnapshot(
+                          liveClient,
+                          clientApts,
+                          catalog
+                        );
+                        await onClearTestAppointments(
+                          liveClient.id,
+                          liveClient.phone,
+                          preserved
+                        );
+                        setConfirmClearTestAptsClientId(null);
+                      }}
+                      className="px-4 py-2.5 bg-red-600 text-white rounded-xl text-xs font-bold"
+                    >
+                      Confirmar Limpiar Citas (Conservar Perfil y Puntos)
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearTestAptsClientId(liveClient.id)}
+                      className="px-4 py-2.5 bg-amber-50 border border-amber-300 text-amber-950 rounded-xl text-xs font-bold hover:bg-amber-100 flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Limpiar Historial de Pruebas
+                    </button>
+                  ))}
+
                 {onDeleteClientHistory &&
                   (confirmClearClientHistoryId === liveClient.id ? (
                     <button
@@ -3062,15 +3212,15 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                       }}
                       className="px-4 py-2.5 bg-red-600 text-white rounded-xl text-xs font-bold"
                     >
-                      Confirmar Borrar Todo el Historial y Reiniciar Puntos
+                      Confirmar Borrar Todo y Reiniciar Puntos
                     </button>
                   ) : (
                     <button
                       type="button"
                       onClick={() => setConfirmClearClientHistoryId(liveClient.id)}
-                      className="px-4 py-2.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs font-bold hover:bg-amber-100 flex items-center gap-1.5"
+                      className="px-4 py-2.5 bg-brand-50 border border-brand-200 text-brand-900 rounded-xl text-xs font-bold hover:bg-brand-100 flex items-center gap-1.5"
                     >
-                      <RotateCcw className="w-3.5 h-3.5" /> Borrar Historial de Prueba
+                      <RotateCcw className="w-3.5 h-3.5" /> Reiniciar Puntos + Historial
                     </button>
                   ))}
 

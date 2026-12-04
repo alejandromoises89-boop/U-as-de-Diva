@@ -73,6 +73,7 @@ import {
   deleteStaffMemberInDb,
   updateAppointmentStaffInDb,
   deletePaymentInDb,
+  clearClientTestAppointmentsInDb,
   deleteClientHistoryInDb,
   deleteClientProfileInDb,
   deleteStaffHistoryInDb
@@ -662,6 +663,39 @@ const App: React.FC = () => {
     addToast('Pago eliminado del historial', 'info');
   };
 
+  const handleClearClientTestAppointments = async (
+    clientId: string,
+    clientPhone: string,
+    preservedClient: ClientProfile
+  ) => {
+    setClients((prev) => {
+      const exists = prev.some((c) => c.id === preservedClient.id);
+      return exists
+        ? prev.map((c) => (c.id === preservedClient.id ? preservedClient : c))
+        : [preservedClient, ...prev];
+    });
+    setAppointments((prev) =>
+      prev.filter(
+        (a) =>
+          !(
+            (clientId && a.clientId === clientId) ||
+            (clientPhone && phonesMatch(a.phone, clientPhone))
+          )
+      )
+    );
+    const { deletedCount, error } = await clearClientTestAppointmentsInDb(
+      clientId,
+      clientPhone,
+      preservedClient
+    );
+    addToast(
+      error
+        ? `Citas de prueba limpiadas localmente (${deletedCount}). Perfil y fidelidad conservados.`
+        : `Se limpiaron ${deletedCount} cita(s) de prueba. Perfil y fidelidad conservados.`,
+      'success'
+    );
+  };
+
   const handleDeleteClientHistory = async (clientId: string, clientPhone: string) => {
     setAppointments((prev) =>
       prev.filter((a) => a.clientId !== clientId && !phonesMatch(a.phone, clientPhone))
@@ -879,6 +913,7 @@ const App: React.FC = () => {
             onUnsubscribePush={handleUnsubscribePush}
             onMarkNotificationRead={handleMarkNotificationRead}
             onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+            onClearTestAppointments={handleClearClientTestAppointments}
             onGoToBooking={(srvId) => {
               if (srvId) {
                 handleSelectService(srvId);
@@ -925,6 +960,7 @@ const App: React.FC = () => {
               onSaveClient={handleSaveClient}
               onAdminLoyaltyUpdate={handleAdminLoyaltyUpdate}
               onDeletePayment={handleDeletePayment}
+              onClearTestAppointments={handleClearClientTestAppointments}
               onDeleteClientHistory={handleDeleteClientHistory}
               onDeleteClientProfile={handleDeleteClientProfile}
               onDeleteStaffHistory={handleDeleteStaffHistory}

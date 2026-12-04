@@ -14,7 +14,8 @@ import {
   Bell,
   BellOff,
   CheckCheck,
-  ShieldCheck
+  ShieldCheck,
+  Trash2
 } from 'lucide-react';
 import {
   Appointment,
@@ -32,7 +33,10 @@ import {
 } from '../constants';
 import { formatCurrency } from '../utils';
 import { normalizePhoneId } from '../src/lib/database';
-import { computeClientLoyaltySummary } from '../src/lib/loyalty';
+import {
+  computeClientLoyaltySummary,
+  freezeClientLoyaltySnapshot
+} from '../src/lib/loyalty';
 import {
   getNotificationPermissionState,
   phonesMatch
@@ -56,6 +60,11 @@ interface ClientPortalProps {
   onUnsubscribePush?: (phone: string) => Promise<void>;
   onMarkNotificationRead?: (id: string) => Promise<void>;
   onMarkAllNotificationsRead?: (phone: string) => Promise<void>;
+  onClearTestAppointments?: (
+    clientId: string,
+    clientPhone: string,
+    preservedClient: ClientProfile
+  ) => Promise<void>;
   onGoToBooking: (serviceId?: string) => void;
 }
 
@@ -71,6 +80,7 @@ const ClientPortal: React.FC<ClientPortalProps> = ({
   onUnsubscribePush,
   onMarkNotificationRead,
   onMarkAllNotificationsRead,
+  onClearTestAppointments,
   onGoToBooking
 }) => {
   const [phoneQuery, setPhoneQuery] = useState(() => {
@@ -92,6 +102,8 @@ const ClientPortal: React.FC<ClientPortalProps> = ({
     }
   });
   const [saving, setSaving] = useState(false);
+  const [confirmClearTestHistory, setConfirmClearTestHistory] = useState(false);
+  const [clearingTestHistory, setClearingTestHistory] = useState(false);
   const [togglingPush, setTogglingPush] = useState(false);
   const [pushPermState, setPushPermState] = useState(() =>
     getNotificationPermissionState()
@@ -395,6 +407,9 @@ const ClientPortal: React.FC<ClientPortalProps> = ({
                 </p>
                 <p className="text-[11px] text-brand-400 mt-1 font-mono tabular-nums">
                   {loyaltySummary.redeemedPoints} pts canjeados
+                  {loyaltySummary.lastRedemptionAt
+                    ? ` · ${new Date(loyaltySummary.lastRedemptionAt).toLocaleDateString('es-ES')}`
+                    : ''}
                 </p>
               </div>
             </div>
@@ -826,9 +841,114 @@ const ClientPortal: React.FC<ClientPortalProps> = ({
 
               {/* Historial de Turnos y Pagos de la Clienta */}
               <div className="bg-white p-6 md:p-8 rounded-3xl border border-brand-200 shadow-sm space-y-5">
-                <h3 className="font-serif text-2xl text-brand-900 border-b border-brand-100 pb-4">
-                  Historial de Pedidos
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-brand-100 pb-4">
+                  <h3 className="font-serif text-2xl text-brand-900">
+                    Historial de Pedidos
+                  </h3>
+                  {clientAppointments.length > 0 &&
+                    onClearTestAppointments &&
+                    !confirmClearTestHistory && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearTestHistory(true)}
+                        className="px-3 py-2 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-[11px] font-bold hover:bg-amber-100 transition-colors flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Limpiar Historial de Pruebas
+                      </button>
+                    )}
+                </div>
+
+                {confirmClearTestHistory &&
+                  clientAppointments.length > 0 &&
+                  onClearTestAppointments && (
+                    <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 space-y-3">
+                      <p className="text-xs text-amber-950 font-medium leading-relaxed">
+                        Se eliminarán únicamente tus <strong>{clientAppointments.length} cita(s)</strong> de prueba. Tu ficha personal y tus <strong>{loyaltySummary.availablePoints} pts</strong> de fidelidad actuales se conservarán intactos.
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={clearingTestHistory}
+                          onClick={async () => {
+                            if (!activePhone.trim()) return;
+                            setClearingTestHistory(true);
+                            try {
+                              const resolvedId =
+                                matchedClient?.id ||
+                                form.id ||
+                                normalizePhoneId(activePhone);
+                              const baseProfile: ClientProfile = {
+                                id: resolvedId,
+                                authUserId: matchedClient?.authUserId || form.authUserId,
+                                fullName:
+                                  (form.fullName || matchedClient?.fullName || 'Cliente').trim(),
+                                phone: activePhone.trim(),
+                                email: form.email || matchedClient?.email,
+                                birthDate: form.birthDate || matchedClient?.birthDate,
+                                preferredService:
+                                  form.preferredService || matchedClient?.preferredService,
+                                preferredPayment:
+                                  form.preferredPayment ||
+                                  matchedClient?.preferredPayment ||
+                                  PaymentMethod.TRANSFER,
+                                nailShape: form.nailShape || matchedClient?.nailShape,
+                                allergiesNotes:
+                                  form.allergiesNotes || matchedClient?.allergiesNotes,
+                                totalVisits:
+                                  form.totalVisits ?? matchedClient?.totalVisits ?? 0,
+                                totalSpent:
+                                  form.totalSpent ?? matchedClient?.totalSpent ?? 0,
+                                loyaltyPoints:
+                                  matchedClient?.loyaltyPoints ?? form.loyaltyPoints ?? 0,
+                                loyaltyPointsRedeemed:
+                                  matchedClient?.loyaltyPointsRedeemed ??
+                                  form.loyaltyPointsRedeemed ??
+                                  0,
+                                loyaltyVouchers:
+                                  matchedClient?.loyaltyVouchers ??
+                                  form.loyaltyVouchers ??
+                                  [],
+                                loyaltyServiceCycles:
+                                  matchedClient?.loyaltyServiceCycles ??
+                                  form.loyaltyServiceCycles ??
+                                  {},
+                                lastVisit: form.lastVisit || matchedClient?.lastVisit,
+                                createdAt:
+                                  matchedClient?.createdAt || form.createdAt || Date.now(),
+                                updatedAt: Date.now()
+                              };
+                              const preserved = freezeClientLoyaltySnapshot(
+                                baseProfile,
+                                clientAppointments,
+                                catalog
+                              );
+                              await onClearTestAppointments(
+                                preserved.id,
+                                preserved.phone,
+                                preserved
+                              );
+                              setConfirmClearTestHistory(false);
+                            } finally {
+                              setClearingTestHistory(false);
+                            }
+                          }}
+                          className="px-4 py-2 bg-red-600 text-white rounded-xl text-xs font-bold hover:bg-red-700 disabled:opacity-50"
+                        >
+                          {clearingTestHistory
+                            ? 'Limpiando...'
+                            : 'Confirmar Limpiar Citas'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingTestHistory}
+                          onClick={() => setConfirmClearTestHistory(false)}
+                          className="px-4 py-2 bg-white border border-brand-200 text-brand-800 rounded-xl text-xs font-semibold hover:bg-brand-50"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                 {clientAppointments.length === 0 ? (
                   <div className="py-10 text-center space-y-3 text-brand-400">

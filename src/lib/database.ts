@@ -238,7 +238,7 @@ const mapClientToRow = (c: ClientProfile) => ({
 
 const mapRowToPayment = (row: any): PaymentRecord => ({
   id: row.id,
-  appointmentId: row.appointment_id,
+  appointmentId: row.appointment_id || '',
   clientId: row.client_id || undefined,
   clientName: row.client_name,
   clientPhone: row.client_phone,
@@ -1415,3 +1415,70 @@ export const deleteStaffHistoryInDb = async (
 
   return { deletedIds: matchingIds, error: error?.message };
 };
+
+export const clearClientTestAppointmentsInDb = async (
+  clientId: string,
+  clientPhone: string,
+  preservedClientSnapshot?: ClientProfile
+): Promise<{ deletedCount: number; error?: string }> => {
+  if (preservedClientSnapshot) {
+    await upsertClientInDb(preservedClientSnapshot);
+  }
+
+  const prevApts = readLocal<Appointment[]>(STORAGE_KEY, []);
+  const matchingApts = prevApts.filter(
+    (a) =>
+      (clientId && a.clientId === clientId) ||
+      (clientPhone && phonesMatch(a.phone, clientPhone))
+  );
+  const matchingAptIds = matchingApts.map((a) => a.id);
+
+  if (matchingAptIds.length > 0) {
+    writeLocal(
+      STORAGE_KEY,
+      prevApts.filter((a) => !matchingAptIds.includes(a.id))
+    );
+  }
+
+  let lastErr: string | undefined;
+
+  // Desvincular pagos antes de borrar citas para evitar ON DELETE CASCADE en Supabase
+  if (matchingAptIds.length > 0) {
+    await supabase
+      .from('payments')
+      .update({ appointment_id: null })
+      .in('appointment_id', matchingAptIds);
+    const { error: aptErr } = await supabase
+      .from('appointments')
+      .delete()
+      .in('id', matchingAptIds);
+    if (aptErr) lastErr = aptErr.message;
+  }
+
+  if (clientId) {
+    await supabase
+      .from('payments')
+      .update({ appointment_id: null })
+      .eq('client_id', clientId);
+    const { error: aptByClientErr } = await supabase
+      .from('appointments')
+      .delete()
+      .eq('client_id', clientId);
+    if (aptByClientErr && !lastErr) lastErr = aptByClientErr.message;
+  }
+
+  if (clientPhone.trim()) {
+    await supabase
+      .from('payments')
+      .update({ appointment_id: null })
+      .eq('client_phone', clientPhone.trim());
+    const { error: aptByPhoneErr } = await supabase
+      .from('appointments')
+      .delete()
+      .eq('phone', clientPhone.trim());
+    if (aptByPhoneErr && !lastErr) lastErr = aptByPhoneErr.message;
+  }
+
+  return { deletedCount: matchingAptIds.length, error: lastErr };
+};
+

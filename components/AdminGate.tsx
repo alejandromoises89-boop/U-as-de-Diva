@@ -6,9 +6,19 @@ interface AdminGateProps {
   onCancel: () => void;
 }
 
+const LOCAL_ADMIN_HASH_KEY = 'nails_by_diva_static_admin_hash';
+
+async function sha256Hex(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 const AdminGate: React.FC<AdminGateProps> = ({ onAuthenticated, onCancel }) => {
   const [statusLoading, setStatusLoading] = useState(true);
   const [isConfigured, setIsConfigured] = useState<boolean>(true);
+  const [staticMode, setStaticMode] = useState<boolean>(false);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -17,14 +27,25 @@ const AdminGate: React.FC<AdminGateProps> = ({ onAuthenticated, onCancel }) => {
   useEffect(() => {
     let active = true;
     fetch('/api/admin/status')
-      .then((res) => res.json())
+      .then(async (res) => {
+        if (!res.ok) throw new Error('No backend');
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) throw new Error('Non-JSON');
+        return res.json();
+      })
       .then((data) => {
         if (!active) return;
+        setStaticMode(false);
         setIsConfigured(Boolean(data.configured));
       })
       .catch(() => {
         if (!active) return;
-        setError('No se pudo conectar con el servidor de autenticación.');
+        setStaticMode(true);
+        try {
+          setIsConfigured(Boolean(localStorage.getItem(LOCAL_ADMIN_HASH_KEY)));
+        } catch {
+          setIsConfigured(false);
+        }
       })
       .finally(() => {
         if (active) setStatusLoading(false);
@@ -51,6 +72,21 @@ const AdminGate: React.FC<AdminGateProps> = ({ onAuthenticated, onCancel }) => {
 
     setSubmitting(true);
     try {
+      if (staticMode) {
+        const digest = await sha256Hex(password.trim());
+        if (!isConfigured) {
+          localStorage.setItem(LOCAL_ADMIN_HASH_KEY, digest);
+          onAuthenticated(`static.${digest.slice(0, 16)}`);
+          return;
+        }
+        const saved = localStorage.getItem(LOCAL_ADMIN_HASH_KEY);
+        if (!saved || saved !== digest) {
+          throw new Error('Clave de administrador incorrecta.');
+        }
+        onAuthenticated(`static.${digest.slice(0, 16)}`);
+        return;
+      }
+
       const endpoint = isConfigured ? '/api/admin/login' : '/api/admin/claim';
       const res = await fetch(endpoint, {
         method: 'POST',
