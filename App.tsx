@@ -869,6 +869,7 @@ const App: React.FC = () => {
       <main className="flex-grow container mx-auto px-3 sm:px-4 py-8 relative">
         {currentView === 'booking' && (
           <div className="animate-in fade-in duration-700 space-y-12">
+            <PWAInstallButton variant="banner" />
             <div id="catalog-section">
               <ServiceCatalog catalog={catalog} onSelectService={handleSelectService} />
             </div>

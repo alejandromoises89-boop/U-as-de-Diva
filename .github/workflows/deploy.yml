@@ -1,4 +1,4 @@
-name: Deploy to GitHub Pages
+name: Deploy Nails by Diva to GitHub Pages
 
 on:
   push:
@@ -17,6 +17,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      VITE_SUPABASE_URL: https://stkoctnsbmgxrvpfmozo.supabase.co
+      VITE_SUPABASE_ANON_KEY: sb_publishable_WGTQ0jcSwxeb5ebNdgtAqg_iTOcdZqJ
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,10 +27,15 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+          cache: 'npm'
       - name: Install dependencies
         run: npm install
-      - name: Build
+      - name: Build production bundle
         run: npm run build
+      - name: Prepare GitHub Pages static fallback
+        run: |
+          touch dist/.nojekyll
+          cp dist/index.html dist/404.html
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
