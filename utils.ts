@@ -2,7 +2,7 @@
 import { Appointment, AppointmentStatus, Expense } from './types';
 import { BUSINESS_PHONE } from './constants';
 import { jsPDF } from 'jspdf';
-import 'jspdf-autotable';
+import autoTable from 'jspdf-autotable';
 
 export const generateId = (): string => {
   return Math.random().toString(36).substring(2, 8).toUpperCase();
@@ -93,12 +93,22 @@ export const sanitizeWhatsAppPhone = (raw: string): string => {
   return digits || BUSINESS_PHONE;
 };
 
+export const generateWhatsAppReminderLink = (apt: Appointment): string => {
+  const text = `Hola ${apt.clientName}, te recordamos tu cita en Nails by Diva.\n\nServicio: ${apt.service}\nFecha: ${formatDate(apt.date)} (${apt.date})\nHora: ${apt.time} hs\n\nPor favor confírmanos tu asistencia. ¡Te esperamos!`;
+  const phone = sanitizeWhatsAppPhone(apt.phone);
+  return `https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(text)}`;
+};
+
 export const generateWhatsAppLink = (
   apt: Appointment,
-  _isReminder: boolean = false,
+  isReminder: boolean = false,
   overrideStatus?: AppointmentStatus,
   businessPhone?: string
 ): string => {
+  if (isReminder) {
+    return generateWhatsAppReminderLink(apt);
+  }
+
   let text = "";
   const status = overrideStatus || apt.status;
 
@@ -165,19 +175,185 @@ export const exportToPDF = (
   doc.text(`EGRESOS: ${formatCurrency(stats.expenses)}`, 20, 75);
   doc.text(`NETO: ${formatCurrency(stats.net)}`, 20, 85);
   
-  (doc as any).autoTable({
+  autoTable(doc, {
     startY: 100,
     head: [['Fecha', 'Cliente', 'Servicio', 'Monto']],
     body: incomeData.map(a => [a.date, a.clientName, a.service, formatCurrency(a.amount || 0)]),
     headStyles: { fillColor: [44, 36, 27] }
   });
   
-  (doc as any).autoTable({
-    startY: (doc as any).lastAutoTable.finalY + 15,
+  autoTable(doc, {
+    startY: ((doc as any).lastAutoTable?.finalY || 110) + 15,
     head: [['Fecha', 'Concepto', 'Monto']],
     body: expenseData.map(e => [e.date, e.description, formatCurrency(e.amount)]),
     headStyles: { fillColor: [212, 175, 55] }
   });
   
   doc.save(`Auditoria_NailsDiva_${startDate}.pdf`);
+};
+
+export interface MonthlyRevenueReportRow {
+  monthKey: string;
+  fullLabel: string;
+  citas: number;
+  ingresos: number;
+  egresos: number;
+  utilidad: number;
+  margin: number;
+}
+
+export interface ServiceRevenueReportRow {
+  name: string;
+  bookings: number;
+  revenue: number;
+  share: number;
+}
+
+export const exportAppointmentsToPDF = (
+  appointments: Appointment[],
+  monthFilter: string = 'all'
+) => {
+  const doc = new jsPDF();
+  const filtered =
+    monthFilter && monthFilter !== 'all'
+      ? appointments.filter((a) => a.date?.startsWith(monthFilter))
+      : appointments;
+
+  const sorted = [...filtered].sort((a, b) =>
+    `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`)
+  );
+
+  const totalConfirmed = sorted
+    .filter(
+      (a) =>
+        a.status === AppointmentStatus.CONFIRMED ||
+        a.status === AppointmentStatus.COMPLETED
+    )
+    .reduce((sum, a) => sum + (a.amount || 0), 0);
+
+  const periodLabel = monthFilter === 'all' ? 'Histórico Completo' : monthFilter;
+  const generatedAt = new Date().toLocaleDateString('es-ES');
+
+  doc.setFillColor(44, 36, 27);
+  doc.rect(0, 0, 210, 38, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(20);
+  doc.text('NAILS by Diva', 14, 19);
+  doc.setFontSize(10);
+  doc.text(`REPORTE CONTABLE DE CITAS · ${periodLabel.toUpperCase()}`, 14, 29);
+
+  doc.setTextColor(44, 36, 27);
+  doc.setFontSize(10);
+  doc.text(`Generado el: ${generatedAt}`, 14, 48);
+  doc.text(`Total citas listadas: ${sorted.length}`, 14, 55);
+  doc.text(`Ingresos confirmados/finalizados: ${formatCurrency(totalConfirmed)}`, 110, 55);
+
+  autoTable(doc, {
+    startY: 63,
+    head: [['Fecha', 'Hora', 'Clienta', 'Servicio', 'Pago', 'Estado', 'Monto']],
+    body: sorted.map((a) => [
+      a.date || '-',
+      `${a.time || '--:--'} hs`,
+      a.clientName,
+      a.service,
+      a.paymentMethod,
+      a.status,
+      formatCurrency(a.amount || 0)
+    ]),
+    styles: { fontSize: 8.5, cellPadding: 2.5 },
+    headStyles: { fillColor: [44, 36, 27], textColor: [255, 255, 255] },
+    alternateRowStyles: { fillColor: [250, 249, 246] },
+    columnStyles: {
+      6: { halign: 'right', fontStyle: 'bold' }
+    }
+  });
+
+  doc.save(`Citas_Contabilidad_NailsDiva_${monthFilter === 'all' ? 'historico' : monthFilter}.pdf`);
+};
+
+export const exportMonthlyRevenueToPDF = (
+  monthlyRows: MonthlyRevenueReportRow[],
+  summary: {
+    income: number;
+    expenses: number;
+    net: number;
+    margin: number;
+    confirmedCount: number;
+  },
+  serviceBreakdown: ServiceRevenueReportRow[],
+  periodLabel: string = 'Todo el período'
+) => {
+  const doc = new jsPDF();
+  const generatedAt = new Date().toLocaleDateString('es-ES');
+
+  doc.setFillColor(44, 36, 27);
+  doc.rect(0, 0, 210, 38, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(20);
+  doc.text('NAILS by Diva', 14, 19);
+  doc.setFontSize(10);
+  doc.text(`REPORTE DE INGRESOS MENSUAL · ${periodLabel.toUpperCase()}`, 14, 29);
+
+  doc.setTextColor(44, 36, 27);
+  doc.setFontSize(10);
+  doc.text(`Emitido: ${generatedAt}`, 14, 47);
+  doc.text(`Citas computadas: ${summary.confirmedCount}`, 140, 47);
+
+  doc.setDrawColor(212, 175, 55);
+  doc.setFillColor(250, 249, 246);
+  doc.roundedRect(14, 52, 182, 24, 3, 3, 'FD');
+  doc.setFontSize(10);
+  doc.text(`Ingresos Brutos: ${formatCurrency(summary.income)}`, 20, 61);
+  doc.text(`Egresos Totales: ${formatCurrency(summary.expenses)}`, 112, 61);
+  doc.text(`Utilidad Neta: ${formatCurrency(summary.net)}`, 20, 70);
+  doc.text(`Margen Neto: ${summary.margin}%`, 112, 70);
+
+  autoTable(doc, {
+    startY: 84,
+    head: [['Mes', 'Citas', 'Ingresos', 'Egresos', 'Utilidad Neta', 'Margen']],
+    body: monthlyRows.map((r) => [
+      r.fullLabel,
+      r.citas,
+      formatCurrency(r.ingresos),
+      formatCurrency(r.egresos),
+      formatCurrency(r.utilidad),
+      `${r.margin}%`
+    ]),
+    styles: { fontSize: 9, cellPadding: 3 },
+    headStyles: { fillColor: [44, 36, 27], textColor: [255, 255, 255] },
+    columnStyles: {
+      1: { halign: 'right' },
+      2: { halign: 'right' },
+      3: { halign: 'right' },
+      4: { halign: 'right', fontStyle: 'bold' },
+      5: { halign: 'right' }
+    }
+  });
+
+  if (serviceBreakdown.length > 0) {
+    const nextY = ((doc as any).lastAutoTable?.finalY || 120) + 12;
+    doc.setFontSize(11);
+    doc.setTextColor(44, 36, 27);
+    doc.text('Desglose de Servicios Más Solicitados', 14, nextY);
+
+    autoTable(doc, {
+      startY: nextY + 4,
+      head: [['Servicio', 'Reservas', 'Participación', 'Ingresos']],
+      body: serviceBreakdown.map((s) => [
+        s.name,
+        s.bookings,
+        `${s.share}%`,
+        formatCurrency(s.revenue)
+      ]),
+      styles: { fontSize: 9, cellPadding: 2.5 },
+      headStyles: { fillColor: [212, 175, 55], textColor: [44, 36, 27] },
+      columnStyles: {
+        1: { halign: 'right' },
+        2: { halign: 'right' },
+        3: { halign: 'right', fontStyle: 'bold' }
+      }
+    });
+  }
+
+  doc.save(`Reporte_Ingresos_Mensual_NailsDiva_${new Date().toISOString().slice(0, 10)}.pdf`);
 };

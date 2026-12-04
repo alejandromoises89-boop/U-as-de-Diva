@@ -21,10 +21,6 @@ import {
   CloudSync,
   ExternalLink,
   FileText,
-  TrendingUp,
-  TrendingDown,
-  BarChart3,
-  PieChart as PieChartIcon,
   CreditCard,
   Eye,
   EyeOff,
@@ -35,23 +31,18 @@ import {
   Users,
   Search,
   Phone,
-  MessageCircle
+  MessageCircle,
+  Bell,
+  Package,
+  AlertTriangle,
+  Minus,
+  Award,
+  Send,
+  UserCheck,
+  History
 } from 'lucide-react';
-import {
-  ResponsiveContainer,
-  AreaChart,
-  Area,
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  Legend,
-  PieChart,
-  Pie,
-  Cell
-} from 'recharts';
+import AnalyticsDashboard from './AnalyticsDashboard';
+import StaffPerformance from './StaffPerformance';
 import {
   Appointment,
   AppointmentStatus,
@@ -64,11 +55,34 @@ import {
   PaymentStatus,
   DatabaseStatus,
   ClientProfile,
-  PaymentMethod
+  PaymentMethod,
+  InventoryItem,
+  PushSubscriptionRecord,
+  StaffMember
 } from '../types';
-import { SUPABASE_SETUP_SQL, NAIL_SHAPES, PAYMENT_METHODS } from '../constants';
-import { generateWhatsAppLink, generateId, formatCurrency, exportToPDF } from '../utils';
+import {
+  SUPABASE_SETUP_SQL,
+  NAIL_SHAPES,
+  PAYMENT_METHODS,
+  INVENTORY_CATEGORIES,
+  LOYALTY_FIRST_REDEMPTION_POINTS
+} from '../constants';
+import {
+  generateWhatsAppLink,
+  generateWhatsAppReminderLink,
+  generateId,
+  formatCurrency,
+  exportToPDF
+} from '../utils';
 import { uploadImageAsset, normalizePhoneId } from '../src/lib/database';
+import {
+  computeClientLoyaltySummary,
+  adminAdjustClientGlobalPoints,
+  adminAdjustServicePoints,
+  adminRedeemAndResetService,
+  adminRedeemAndResetClientAccount
+} from '../src/lib/loyalty';
+import { phonesMatch } from '../src/lib/supabaseMessaging';
 
 interface AdminPanelProps {
   appointments: Appointment[];
@@ -76,10 +90,14 @@ interface AdminPanelProps {
   clients?: ClientProfile[];
   settings: AppSettings;
   expenses: Expense[];
+  inventory?: InventoryItem[];
   catalog: Record<string, CatalogItem>;
+  staffMembers?: StaffMember[];
+  pushSubscriptions?: PushSubscriptionRecord[];
   dbStatus: DatabaseStatus;
   onRefreshData: () => Promise<void>;
   onUpdateStatus: (id: string, status: AppointmentStatus) => void;
+  onSendPushReminder?: (apt: Appointment) => Promise<void>;
   onUpdateAmount: (id: string, amount: number) => void;
   onUpdatePayment: (
     paymentId: string,
@@ -87,10 +105,26 @@ interface AdminPanelProps {
     patch: Partial<Pick<PaymentRecord, 'paymentStatus' | 'paidAmount' | 'referenceNumber' | 'notes'>>
   ) => Promise<void>;
   onSaveClient?: (client: ClientProfile) => Promise<void>;
+  onAdminLoyaltyUpdate?: (client: ClientProfile, canjeLabel?: string) => Promise<void> | void;
+  onDeletePayment?: (paymentId: string) => Promise<void> | void;
+  onDeleteClientHistory?: (clientId: string, clientPhone: string) => Promise<void> | void;
+  onDeleteClientProfile?: (clientId: string, clientPhone: string) => Promise<void> | void;
+  onDeleteStaffHistory?: (staffId: string, staffName?: string) => Promise<void> | void;
+  onSaveStaffMember?: (member: StaffMember) => Promise<void> | void;
+  onDeleteStaffMember?: (id: string) => Promise<void> | void;
+  onAssignAppointmentStaff?: (
+    appointmentId: string,
+    staffId?: string,
+    staffName?: string,
+    durationMinutes?: number
+  ) => Promise<void> | void;
   onUpdateSettings: (settings: AppSettings) => Promise<void> | void;
   onSaveService: (item: CatalogItem) => Promise<void>;
   onDeleteService: (id: string) => Promise<void>;
   onRestoreDefaultCatalog: () => Promise<void>;
+  onSaveInventoryItem?: (item: InventoryItem) => Promise<void> | void;
+  onDeleteInventoryItem?: (id: string) => Promise<void> | void;
+  onRestoreDefaultInventory?: () => Promise<void> | void;
   onDelete: (id: string) => void;
   onAddExpense: (expense: Expense) => void;
   onDeleteExpense: (id: string) => void;
@@ -104,32 +138,77 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   clients = [],
   settings = { slotInterval: 90 } as AppSettings,
   expenses = [],
+  inventory = [],
   catalog = {},
+  staffMembers = [],
+  pushSubscriptions = [],
   dbStatus,
   onRefreshData,
   onUpdateStatus,
+  onSendPushReminder,
   onUpdatePayment,
   onSaveClient,
+  onAdminLoyaltyUpdate,
+  onDeletePayment,
+  onDeleteClientHistory,
+  onDeleteClientProfile,
+  onDeleteStaffHistory,
+  onSaveStaffMember,
+  onDeleteStaffMember,
+  onAssignAppointmentStaff,
   onUpdateSettings,
   onSaveService,
   onDeleteService,
   onRestoreDefaultCatalog,
+  onSaveInventoryItem,
+  onDeleteInventoryItem,
+  onRestoreDefaultInventory,
   onDelete,
   onAddExpense,
   onDeleteExpense
 }) => {
   const [activeTab, setActiveTab] = useState<
-    'dashboard' | 'appointments' | 'payments' | 'clients' | 'expenses' | 'services' | 'settings'
+    | 'dashboard'
+    | 'appointments'
+    | 'payments'
+    | 'clients'
+    | 'loyalty'
+    | 'staff'
+    | 'inventory'
+    | 'expenses'
+    | 'services'
+    | 'settings'
   >('dashboard');
   const [dateFilter, setDateFilter] = useState<'all' | 'day' | 'week' | 'month'>('all');
   const [paymentFilter, setPaymentFilter] = useState<'all' | PaymentStatus>('all');
   const [clientSearch, setClientSearch] = useState('');
+  const [loyaltySearch, setLoyaltySearch] = useState('');
+  const [selectedLoyaltyClientId, setSelectedLoyaltyClientId] = useState<string | null>(null);
+  const [globalPointEdits, setGlobalPointEdits] = useState<Record<string, string>>({});
+  const [servicePointEdits, setServicePointEdits] = useState<Record<string, string>>({});
+  const [newServiceKeyMap, setNewServiceKeyMap] = useState<Record<string, string>>({});
+  const [confirmResetClientId, setConfirmResetClientId] = useState<string | null>(null);
+  const [confirmResetServiceKey, setConfirmResetServiceKey] = useState<string | null>(null);
+  const [confirmDeletePaymentId, setConfirmDeletePaymentId] = useState<string | null>(null);
+  const [inspectingClientHistory, setInspectingClientHistory] = useState<ClientProfile | null>(
+    null
+  );
+  const [confirmClearClientHistoryId, setConfirmClearClientHistoryId] = useState<string | null>(
+    null
+  );
+  const [confirmDeleteClientProfileId, setConfirmDeleteClientProfileId] = useState<string | null>(
+    null
+  );
+  const [confirmDeleteAptId, setConfirmDeleteAptId] = useState<string | null>(null);
+  const [inventorySearch, setInventorySearch] = useState('');
+  const [inventoryFilter, setInventoryFilter] = useState<'all' | 'low' | 'ok'>('all');
   const [isUploadingImage, setIsUploadingImage] = useState(false);
   const [isRefreshingDb, setIsRefreshingDb] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
   const [showSqlModal, setShowSqlModal] = useState(false);
   const [proofPreviewUrl, setProofPreviewUrl] = useState<string | null>(null);
   const [confirmDeleteServiceId, setConfirmDeleteServiceId] = useState<string | null>(null);
+  const [confirmDeleteInventoryId, setConfirmDeleteInventoryId] = useState<string | null>(null);
 
   const [startDate] = useState(
     new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0]
@@ -139,10 +218,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
   const [editingService, setEditingService] = useState<CatalogItem | null>(null);
   const [editingExpense, setEditingExpense] = useState<Partial<Expense> | null>(null);
   const [editingClient, setEditingClient] = useState<Partial<ClientProfile> | null>(null);
+  const [editingInventory, setEditingInventory] = useState<Partial<InventoryItem> | null>(null);
   const [localSettings, setLocalSettings] = useState<AppSettings>(settings);
-  const [chartType, setChartType] = useState<'area' | 'bar'>('area');
-  const [chartRange, setChartRange] = useState<'6m' | '12m' | 'all'>('all');
-  const [breakdownView, setBreakdownView] = useState<'expenses' | 'services'>('expenses');
 
   React.useEffect(() => {
     setLocalSettings(settings);
@@ -217,6 +294,49 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     );
   }, [clients, clientSearch]);
 
+  const lowStockItems = useMemo(() => {
+    return inventory
+      .filter((item) => item.currentStock <= item.minStock)
+      .slice()
+      .sort((a, b) => a.currentStock - b.currentStock);
+  }, [inventory]);
+
+  const outOfStockCount = useMemo(() => {
+    return inventory.filter((item) => item.currentStock <= 0).length;
+  }, [inventory]);
+
+  const filteredInventory = useMemo(() => {
+    const q = inventorySearch.trim().toLowerCase();
+    return inventory
+      .filter((item) => {
+        if (inventoryFilter === 'low' && item.currentStock > item.minStock) return false;
+        if (inventoryFilter === 'ok' && item.currentStock <= item.minStock) return false;
+        if (!q) return true;
+        return (
+          item.name.toLowerCase().includes(q) ||
+          item.category.toLowerCase().includes(q) ||
+          (item.serviceType && item.serviceType.toLowerCase().includes(q)) ||
+          (item.supplier && item.supplier.toLowerCase().includes(q))
+        );
+      })
+      .slice()
+      .sort((a, b) => {
+        const aLow = a.currentStock <= a.minStock ? 0 : 1;
+        const bLow = b.currentStock <= b.minStock ? 0 : 1;
+        if (aLow !== bLow) return aLow - bLow;
+        return a.currentStock - b.currentStock;
+      });
+  }, [inventory, inventoryFilter, inventorySearch]);
+
+  const handleQuickAdjustStock = async (item: InventoryItem, delta: number) => {
+    if (!onSaveInventoryItem) return;
+    await onSaveInventoryItem({
+      ...item,
+      currentStock: Math.max(0, item.currentStock + delta),
+      updatedAt: Date.now()
+    });
+  };
+
   const stats = useMemo<FinancialStats>(() => {
     const income = appointments
       .filter(
@@ -228,121 +348,6 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
     const expTotal = expenses.reduce((sum, e) => sum + e.amount, 0);
     return { income, expenses: expTotal, net: income - expTotal };
   }, [appointments, expenses]);
-
-  const confirmedCount = useMemo(() => {
-    return appointments.filter(
-      (a) =>
-        a.status === AppointmentStatus.COMPLETED ||
-        a.status === AppointmentStatus.CONFIRMED
-    ).length;
-  }, [appointments]);
-
-  const monthlyFinancialData = useMemo(() => {
-    const monthlyMap = new Map<
-      string,
-      { ingresos: number; egresos: number; citas: number }
-    >();
-
-    appointments.forEach((a) => {
-      if (
-        a.status !== AppointmentStatus.COMPLETED &&
-        a.status !== AppointmentStatus.CONFIRMED
-      )
-        return;
-      if (!a.date || a.date.length < 7) return;
-      const key = a.date.slice(0, 7);
-      const current = monthlyMap.get(key) || { ingresos: 0, egresos: 0, citas: 0 };
-      current.ingresos += a.amount || 0;
-      current.citas += 1;
-      monthlyMap.set(key, current);
-    });
-
-    expenses.forEach((e) => {
-      if (!e.date || e.date.length < 7) return;
-      const key = e.date.slice(0, 7);
-      const current = monthlyMap.get(key) || { ingresos: 0, egresos: 0, citas: 0 };
-      current.egresos += e.amount || 0;
-      monthlyMap.set(key, current);
-    });
-
-    const sortedKeys = Array.from(monthlyMap.keys()).sort((a, b) => a.localeCompare(b));
-    const slicedKeys =
-      chartRange === '6m'
-        ? sortedKeys.slice(-6)
-        : chartRange === '12m'
-        ? sortedKeys.slice(-12)
-        : sortedKeys;
-
-    return slicedKeys.map((key) => {
-      const [yearStr, monthStr] = key.split('-');
-      const d = new Date(Number(yearStr), Number(monthStr) - 1, 1);
-      const shortMonth = d.toLocaleDateString('es-ES', { month: 'short' }).replace('.', '');
-      const label = `${
-        shortMonth.charAt(0).toUpperCase() + shortMonth.slice(1)
-      } ${yearStr.slice(-2)}`;
-      const fullLabel = d.toLocaleDateString('es-ES', {
-        month: 'long',
-        year: 'numeric'
-      });
-      const entry = monthlyMap.get(key)!;
-      const utilidad = entry.ingresos - entry.egresos;
-      const margin =
-        entry.ingresos > 0 ? Math.round((utilidad / entry.ingresos) * 100) : 0;
-
-      return {
-        monthKey: key,
-        label,
-        fullLabel: fullLabel.charAt(0).toUpperCase() + fullLabel.slice(1),
-        ingresos: entry.ingresos,
-        egresos: entry.egresos,
-        utilidad,
-        citas: entry.citas,
-        margin
-      };
-    });
-  }, [appointments, expenses, chartRange]);
-
-  const breakdownData = useMemo(() => {
-    const map = new Map<string, number>();
-    if (breakdownView === 'expenses') {
-      expenses.forEach((e) => {
-        const key = e.category || 'Otros';
-        map.set(key, (map.get(key) || 0) + (e.amount || 0));
-      });
-    } else {
-      appointments.forEach((a) => {
-        if (
-          a.status !== AppointmentStatus.COMPLETED &&
-          a.status !== AppointmentStatus.CONFIRMED
-        )
-          return;
-        const key = a.service || 'Servicio';
-        map.set(key, (map.get(key) || 0) + (a.amount || 0));
-      });
-    }
-    const entries = Array.from(map.entries())
-      .map(([name, value]) => ({ name, value }))
-      .sort((a, b) => b.value - a.value);
-    const total = entries.reduce((sum, item) => sum + item.value, 0);
-    return entries.map((item) => ({
-      ...item,
-      percent: total > 0 ? Math.round((item.value / total) * 100) : 0
-    }));
-  }, [expenses, appointments, breakdownView]);
-
-  const CHART_COLORS = ['#2C241B', '#D4AF37', '#8C6D46', '#B91C1C', '#5D534A', '#AA8C2C'];
-
-  const formatCompactCurrency = (value: number) => {
-    if (Math.abs(value) >= 1_000_000) {
-      return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
-    }
-    if (Math.abs(value) >= 1_000) {
-      return `${Math.round(value / 1_000)}k`;
-    }
-    return `${value}`;
-  };
-
-  const profitMargin = stats.income > 0 ? Math.round((stats.net / stats.income) * 100) : 0;
 
   const handleNotifyStatus = (apt: Appointment, status: AppointmentStatus) => {
     onUpdateStatus(apt.id, status);
@@ -506,6 +511,79 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
+      {/* SISTEMA DE ALERTAS DE STOCK BAJO */}
+      {lowStockItems.length > 0 && (
+        <div
+          role="alert"
+          className="bg-amber-50 border border-amber-300 rounded-3xl p-5 md:p-6 space-y-4"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start sm:items-center gap-3">
+              <div className="p-2.5 bg-amber-100 text-amber-800 rounded-2xl shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="font-serif text-lg md:text-xl text-amber-950">
+                  Alerta de Stock Bajo en Insumos ({lowStockItems.length})
+                </h4>
+                <p className="text-xs text-amber-800">
+                  {outOfStockCount > 0
+                    ? `${outOfStockCount} agotado(s) y ${lowStockItems.length - outOfStockCount} en nivel mínimo para servicios.`
+                    : 'Estos insumos alcanzaron su mínimo recomendado para atender reservas.'}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setInventoryFilter('low');
+                setActiveTab('inventory');
+              }}
+              className="px-4 py-2.5 bg-brand-900 text-white rounded-xl text-xs font-semibold hover:bg-black transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
+            >
+              Gestionar Inventario
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {lowStockItems.map((item) => {
+              const isOut = item.currentStock <= 0;
+              return (
+                <div
+                  key={item.id}
+                  className={`flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border ${
+                    isOut
+                      ? 'bg-red-50 border-red-200'
+                      : 'bg-white border-amber-200'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-brand-900 truncate">
+                      {item.name}
+                    </p>
+                    <p className="text-[11px] text-brand-800 font-mono tabular-nums">
+                      Stock: <strong className={isOut ? 'text-red-700' : 'text-amber-800'}>{item.currentStock}</strong> / mín. {item.minStock} {item.unit}
+                      {item.serviceType ? ` · ${item.serviceType}` : ''}
+                    </p>
+                  </div>
+                  {onSaveInventoryItem && (
+                    <button
+                      type="button"
+                      onClick={() => handleQuickAdjustStock(item, 5)}
+                      className="px-2.5 py-1.5 bg-brand-50 border border-brand-200 text-brand-900 rounded-lg text-[11px] font-semibold hover:bg-brand-900 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                      title="Reponer +5 unidades"
+                    >
+                      +5 Reponer
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* TABS NAVIGATION */}
       <div className="flex overflow-x-auto no-scrollbar gap-2 bg-white/85 backdrop-blur-xl p-2 rounded-[2rem] border border-brand-200 shadow-sm sticky top-14 z-40">
         {[
@@ -513,6 +591,17 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
           { id: 'appointments', icon: List, label: `Agenda (${appointments.length})` },
           { id: 'payments', icon: CreditCard, label: `Pagos (${payments.length})` },
           { id: 'clients', icon: Users, label: `Clientas (${clients.length})` },
+          { id: 'loyalty', icon: Award, label: 'Fidelidad y Canjes' },
+          { id: 'staff', icon: UserCheck, label: 'Rendimiento del personal' },
+          {
+            id: 'inventory',
+            icon: Package,
+            label:
+              lowStockItems.length > 0
+                ? `Inventario (${lowStockItems.length} bajo)`
+                : `Inventario (${inventory.length})`,
+            hasAlert: lowStockItems.length > 0
+          },
           { id: 'expenses', icon: DollarSign, label: 'Egresos' },
           { id: 'services', icon: Sparkles, label: 'Servicios y Fotos' },
           { id: 'settings', icon: Settings, label: 'Ajustes' }
@@ -520,9 +609,11 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
           <button
             key={t.id}
             onClick={() => setActiveTab(t.id as any)}
-            className={`flex items-center gap-2 px-5 py-4 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all whitespace-nowrap ${
+            className={`flex items-center gap-2 px-5 py-4 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all whitespace-nowrap shrink-0 ${
               activeTab === t.id
                 ? 'bg-brand-900 text-white shadow-xl'
+                : t.hasAlert
+                ? 'text-amber-800 bg-amber-50 hover:bg-amber-100'
                 : 'text-brand-400 hover:bg-brand-50'
             }`}
           >
@@ -532,505 +623,41 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
       </div>
 
       <div className="min-h-[500px]">
-        {/* TAB: DASHBOARD FINANCIERO */}
+        {/* TAB: DASHBOARD ANALÍTICO */}
         {activeTab === 'dashboard' && (
-          <div className="space-y-8 animate-in slide-in-from-bottom-5">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              <div className="bg-white p-8 md:p-10 rounded-[2.5rem] border border-brand-200 shadow-lg text-center flex flex-col justify-between">
-                <p className="text-[10px] font-black text-brand-400 uppercase tracking-widest mb-3">
-                  Ventas Brutas
-                </p>
-                <h3 className="text-4xl lg:text-5xl font-mono font-black text-green-600">
-                  {formatCurrency(stats.income)}
-                </h3>
-                <p className="text-[10px] mt-3 text-brand-400 font-bold uppercase tracking-wider">
-                  {confirmedCount} citas confirmadas / finalizadas
-                </p>
-              </div>
-              <div className="bg-white p-8 md:p-10 rounded-[2.5rem] border border-brand-200 shadow-lg text-center flex flex-col justify-between">
-                <p className="text-[10px] font-black text-brand-400 uppercase tracking-widest mb-3">
-                  Gastos
-                </p>
-                <h3 className="text-4xl lg:text-5xl font-mono font-black text-red-600">
-                  {formatCurrency(stats.expenses)}
-                </h3>
-                <p className="text-[10px] mt-3 text-brand-400 font-bold uppercase tracking-wider">
-                  {expenses.length} egresos registrados
-                </p>
-              </div>
-              <div className="bg-brand-900 p-8 md:p-10 rounded-[2.5rem] shadow-xl text-center text-white flex flex-col justify-between">
-                <p className="text-[10px] font-black text-gold-400 uppercase tracking-widest mb-3">
-                  Utilidad Neta
-                </p>
-                <h3
-                  className={`text-4xl lg:text-5xl font-mono font-black ${
-                    stats.net < 0 ? 'text-red-400' : 'text-white'
-                  }`}
-                >
-                  {formatCurrency(stats.net)}
-                </h3>
-                <p className="text-[10px] mt-3 text-gold-400/90 font-bold uppercase tracking-wider">
-                  Margen neto: {profitMargin}%
-                </p>
-              </div>
-            </div>
+          <AnalyticsDashboard
+            appointments={appointments}
+            expenses={expenses}
+            catalog={catalog}
+            settings={settings}
+          />
+        )}
 
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <div className="lg:col-span-8 bg-white p-6 md:p-8 rounded-[2.5rem] border border-brand-200 shadow-xl space-y-6">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div>
-                    <div className="flex items-center gap-2 text-gold-600 text-[10px] font-black uppercase tracking-widest mb-1">
-                      <TrendingUp className="w-4 h-4" /> Dashboard Financiero
-                    </div>
-                    <h3 className="font-serif text-2xl md:text-3xl text-brand-900">
-                      Ingresos vs. Egresos Mensuales
-                    </h3>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="flex bg-brand-50 p-1 rounded-xl border border-brand-100">
-                      {(['6m', '12m', 'all'] as const).map((r) => (
-                        <button
-                          key={r}
-                          onClick={() => setChartRange(r)}
-                          className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider transition-all ${
-                            chartRange === r
-                              ? 'bg-brand-900 text-white shadow-sm'
-                              : 'text-brand-400 hover:text-brand-900'
-                          }`}
-                        >
-                          {r === 'all' ? 'Todo' : r.toUpperCase()}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="flex bg-brand-50 p-1 rounded-xl border border-brand-100">
-                      <button
-                        onClick={() => setChartType('area')}
-                        className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition-all ${
-                          chartType === 'area'
-                            ? 'bg-gold-500 text-white shadow-sm'
-                            : 'text-brand-400 hover:text-brand-900'
-                        }`}
-                      >
-                        <TrendingUp className="w-3.5 h-3.5" /> Área
-                      </button>
-                      <button
-                        onClick={() => setChartType('bar')}
-                        className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition-all ${
-                          chartType === 'bar'
-                            ? 'bg-gold-500 text-white shadow-sm'
-                            : 'text-brand-400 hover:text-brand-900'
-                        }`}
-                      >
-                        <BarChart3 className="w-3.5 h-3.5" /> Barras
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {monthlyFinancialData.length === 0 ? (
-                  <div className="h-[320px] flex flex-col items-center justify-center bg-brand-50/60 rounded-3xl border border-dashed border-brand-200 text-center p-6">
-                    <BarChart3 className="w-10 h-10 text-brand-300 mb-3" />
-                    <p className="font-serif text-lg text-brand-800">
-                      Sin movimientos mensuales registrados
-                    </p>
-                    <p className="text-xs text-brand-400 mt-1">
-                      Confirma citas o registra gastos para visualizar las tendencias.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="h-[320px] w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      {chartType === 'area' ? (
-                        <AreaChart
-                          data={monthlyFinancialData}
-                          margin={{ top: 10, right: 12, left: 0, bottom: 0 }}
-                        >
-                          <defs>
-                            <linearGradient id="incomeGrad" x1="0" y1="0" x2="0" y2="1">
-                              <stop offset="5%" stopColor="#D4AF37" stopOpacity={0.38} />
-                              <stop offset="95%" stopColor="#D4AF37" stopOpacity={0.02} />
-                            </linearGradient>
-                            <linearGradient id="expenseGrad" x1="0" y1="0" x2="0" y2="1">
-                              <stop offset="5%" stopColor="#DC2626" stopOpacity={0.28} />
-                              <stop offset="95%" stopColor="#DC2626" stopOpacity={0.02} />
-                            </linearGradient>
-                          </defs>
-                          <CartesianGrid
-                            strokeDasharray="3 3"
-                            stroke="#EADFD0"
-                            vertical={false}
-                          />
-                          <XAxis
-                            dataKey="label"
-                            tick={{ fill: '#5D534A', fontSize: 11, fontWeight: 700 }}
-                            axisLine={{ stroke: '#DCC8B3' }}
-                            tickLine={false}
-                          />
-                          <YAxis
-                            tickFormatter={formatCompactCurrency}
-                            tick={{ fill: '#5D534A', fontSize: 11, fontWeight: 600 }}
-                            axisLine={false}
-                            tickLine={false}
-                            width={52}
-                          />
-                          <Tooltip
-                            content={({ active, payload }) => {
-                              if (!active || !payload || !payload.length) return null;
-                              const row = payload[0].payload;
-                              return (
-                                <div className="bg-brand-900 text-white p-4 rounded-2xl shadow-2xl border border-gold-500/30 min-w-[210px] space-y-2">
-                                  <div className="flex items-center justify-between border-b border-white/10 pb-2">
-                                    <span className="font-serif text-sm text-gold-400">
-                                      {row.fullLabel}
-                                    </span>
-                                    <span className="text-[10px] font-bold uppercase text-brand-200">
-                                      {row.citas} citas
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between items-center text-xs">
-                                    <span className="text-gold-400 font-semibold">
-                                      Ingresos
-                                    </span>
-                                    <span className="font-mono font-bold">
-                                      {formatCurrency(row.ingresos)}
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between items-center text-xs">
-                                    <span className="text-red-300 font-semibold">
-                                      Egresos
-                                    </span>
-                                    <span className="font-mono font-bold">
-                                      {formatCurrency(row.egresos)}
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between items-center text-xs pt-2 border-t border-white/10">
-                                    <span className="font-bold uppercase text-[10px] tracking-wider text-brand-200">
-                                      Utilidad
-                                    </span>
-                                    <span
-                                      className={`font-mono font-black ${
-                                        row.utilidad >= 0 ? 'text-green-400' : 'text-red-400'
-                                      }`}
-                                    >
-                                      {formatCurrency(row.utilidad)}
-                                    </span>
-                                  </div>
-                                </div>
-                              );
-                            }}
-                          />
-                          <Legend
-                            wrapperStyle={{
-                              fontSize: '11px',
-                              fontWeight: 700,
-                              paddingTop: '12px'
-                            }}
-                          />
-                          <Area
-                            type="monotone"
-                            dataKey="ingresos"
-                            name="Ingresos"
-                            stroke="#D4AF37"
-                            strokeWidth={3}
-                            fillOpacity={1}
-                            fill="url(#incomeGrad)"
-                            dot={{ r: 4, fill: '#D4AF37', strokeWidth: 2, stroke: '#fff' }}
-                            activeDot={{ r: 6 }}
-                          />
-                          <Area
-                            type="monotone"
-                            dataKey="egresos"
-                            name="Egresos"
-                            stroke="#DC2626"
-                            strokeWidth={2.5}
-                            fillOpacity={1}
-                            fill="url(#expenseGrad)"
-                            dot={{ r: 4, fill: '#DC2626', strokeWidth: 2, stroke: '#fff' }}
-                            activeDot={{ r: 6 }}
-                          />
-                        </AreaChart>
-                      ) : (
-                        <BarChart
-                          data={monthlyFinancialData}
-                          margin={{ top: 10, right: 12, left: 0, bottom: 0 }}
-                        >
-                          <CartesianGrid
-                            strokeDasharray="3 3"
-                            stroke="#EADFD0"
-                            vertical={false}
-                          />
-                          <XAxis
-                            dataKey="label"
-                            tick={{ fill: '#5D534A', fontSize: 11, fontWeight: 700 }}
-                            axisLine={{ stroke: '#DCC8B3' }}
-                            tickLine={false}
-                          />
-                          <YAxis
-                            tickFormatter={formatCompactCurrency}
-                            tick={{ fill: '#5D534A', fontSize: 11, fontWeight: 600 }}
-                            axisLine={false}
-                            tickLine={false}
-                            width={52}
-                          />
-                          <Tooltip
-                            content={({ active, payload }) => {
-                              if (!active || !payload || !payload.length) return null;
-                              const row = payload[0].payload;
-                              return (
-                                <div className="bg-brand-900 text-white p-4 rounded-2xl shadow-2xl border border-gold-500/30 min-w-[210px] space-y-2">
-                                  <div className="flex items-center justify-between border-b border-white/10 pb-2">
-                                    <span className="font-serif text-sm text-gold-400">
-                                      {row.fullLabel}
-                                    </span>
-                                    <span className="text-[10px] font-bold uppercase text-brand-200">
-                                      {row.citas} citas
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between items-center text-xs">
-                                    <span className="text-gold-400 font-semibold">
-                                      Ingresos
-                                    </span>
-                                    <span className="font-mono font-bold">
-                                      {formatCurrency(row.ingresos)}
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between items-center text-xs">
-                                    <span className="text-red-300 font-semibold">
-                                      Egresos
-                                    </span>
-                                    <span className="font-mono font-bold">
-                                      {formatCurrency(row.egresos)}
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between items-center text-xs pt-2 border-t border-white/10">
-                                    <span className="font-bold uppercase text-[10px] tracking-wider text-brand-200">
-                                      Utilidad
-                                    </span>
-                                    <span
-                                      className={`font-mono font-black ${
-                                        row.utilidad >= 0 ? 'text-green-400' : 'text-red-400'
-                                      }`}
-                                    >
-                                      {formatCurrency(row.utilidad)}
-                                    </span>
-                                  </div>
-                                </div>
-                              );
-                            }}
-                          />
-                          <Legend
-                            wrapperStyle={{
-                              fontSize: '11px',
-                              fontWeight: 700,
-                              paddingTop: '12px'
-                            }}
-                          />
-                          <Bar
-                            dataKey="ingresos"
-                            name="Ingresos"
-                            fill="#2C241B"
-                            radius={[8, 8, 0, 0]}
-                            maxBarSize={36}
-                          />
-                          <Bar
-                            dataKey="egresos"
-                            name="Egresos"
-                            fill="#DC2626"
-                            radius={[8, 8, 0, 0]}
-                            maxBarSize={36}
-                          />
-                        </BarChart>
-                      )}
-                    </ResponsiveContainer>
-                  </div>
-                )}
-              </div>
-
-              <div className="lg:col-span-4 bg-white p-6 md:p-8 rounded-[2.5rem] border border-brand-200 shadow-xl flex flex-col justify-between space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-1.5 text-gold-600 text-[10px] font-black uppercase tracking-widest mb-1">
-                      <PieChartIcon className="w-3.5 h-3.5" /> Distribución
-                    </div>
-                    <h3 className="font-serif text-xl text-brand-900">
-                      {breakdownView === 'expenses'
-                        ? 'Gastos por Categoría'
-                        : 'Ingresos por Servicio'}
-                    </h3>
-                  </div>
-                  <div className="flex bg-brand-50 p-1 rounded-xl border border-brand-100">
-                    <button
-                      onClick={() => setBreakdownView('expenses')}
-                      className={`px-2.5 py-1.5 rounded-lg text-[9px] font-black uppercase transition-all ${
-                        breakdownView === 'expenses'
-                          ? 'bg-brand-900 text-white'
-                          : 'text-brand-400 hover:text-brand-900'
-                      }`}
-                    >
-                      Egresos
-                    </button>
-                    <button
-                      onClick={() => setBreakdownView('services')}
-                      className={`px-2.5 py-1.5 rounded-lg text-[9px] font-black uppercase transition-all ${
-                        breakdownView === 'services'
-                          ? 'bg-brand-900 text-white'
-                          : 'text-brand-400 hover:text-brand-900'
-                      }`}
-                    >
-                      Servicios
-                    </button>
-                  </div>
-                </div>
-
-                {breakdownData.length === 0 ? (
-                  <div className="flex-1 flex items-center justify-center text-center py-12 text-brand-300 text-xs italic">
-                    Sin datos para mostrar
-                  </div>
-                ) : (
-                  <>
-                    <div className="h-[180px] w-full">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                          <Pie
-                            data={breakdownData}
-                            dataKey="value"
-                            nameKey="name"
-                            cx="50%"
-                            cy="50%"
-                            innerRadius={48}
-                            outerRadius={74}
-                            paddingAngle={3}
-                          >
-                            {breakdownData.map((entry, idx) => (
-                              <Cell
-                                key={entry.name}
-                                fill={CHART_COLORS[idx % CHART_COLORS.length]}
-                              />
-                            ))}
-                          </Pie>
-                          <Tooltip
-                            formatter={(value: number) => formatCurrency(value)}
-                            contentStyle={{
-                              backgroundColor: '#2C241B',
-                              border: 'none',
-                              borderRadius: '12px',
-                              color: '#fff',
-                              fontSize: '12px'
-                            }}
-                            itemStyle={{ color: '#E5C558', fontWeight: 700 }}
-                          />
-                        </PieChart>
-                      </ResponsiveContainer>
-                    </div>
-                    <div className="space-y-2.5 max-h-[150px] overflow-y-auto pr-1">
-                      {breakdownData.map((item, idx) => (
-                        <div
-                          key={item.name}
-                          className="flex items-center justify-between text-xs"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span
-                              className="w-2.5 h-2.5 rounded-full shrink-0"
-                              style={{
-                                backgroundColor: CHART_COLORS[idx % CHART_COLORS.length]
-                              }}
-                            />
-                            <span className="font-bold text-brand-800 truncate">
-                              {item.name}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <span className="text-[10px] font-black text-brand-400">
-                              {item.percent}%
-                            </span>
-                            <span className="font-mono font-bold text-brand-900">
-                              {formatCurrency(item.value)}
-                            </span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-            </div>
-
-            {monthlyFinancialData.length > 0 && (
-              <div className="bg-white p-6 md:p-8 rounded-[2.5rem] border border-brand-200 shadow-lg overflow-hidden">
-                <h4 className="font-serif text-xl text-brand-900 mb-4">Detalle Mensual</h4>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-brand-200 text-[10px] font-black uppercase tracking-widest text-brand-400">
-                        <th className="py-3 pr-4">Mes</th>
-                        <th className="py-3 px-4 text-center">Citas</th>
-                        <th className="py-3 px-4 text-right">Ingresos</th>
-                        <th className="py-3 px-4 text-right">Egresos</th>
-                        <th className="py-3 px-4 text-right">Utilidad Neta</th>
-                        <th className="py-3 pl-4 text-right">Margen</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-brand-100 text-xs">
-                      {monthlyFinancialData
-                        .slice()
-                        .reverse()
-                        .map((row) => (
-                          <tr
-                            key={row.monthKey}
-                            className="hover:bg-brand-50/70 transition-colors"
-                          >
-                            <td className="py-3.5 pr-4 font-bold text-brand-900">
-                              {row.fullLabel}
-                            </td>
-                            <td className="py-3.5 px-4 text-center font-mono text-brand-800">
-                              {row.citas}
-                            </td>
-                            <td className="py-3.5 px-4 text-right font-mono font-bold text-green-600">
-                              {formatCurrency(row.ingresos)}
-                            </td>
-                            <td className="py-3.5 px-4 text-right font-mono font-bold text-red-600">
-                              {formatCurrency(row.egresos)}
-                            </td>
-                            <td
-                              className={`py-3.5 px-4 text-right font-mono font-black ${
-                                row.utilidad >= 0 ? 'text-brand-900' : 'text-red-600'
-                              }`}
-                            >
-                              {formatCurrency(row.utilidad)}
-                            </td>
-                            <td className="py-3.5 pl-4 text-right">
-                              <span
-                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black ${
-                                  row.margin >= 0
-                                    ? 'bg-green-50 text-green-700'
-                                    : 'bg-red-50 text-red-700'
-                                }`}
-                              >
-                                {row.margin >= 0 ? (
-                                  <TrendingUp className="w-3 h-3" />
-                                ) : (
-                                  <TrendingDown className="w-3 h-3" />
-                                )}
-                                {row.margin}%
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </div>
+        {/* TAB: RENDIMIENTO DEL PERSONAL */}
+        {activeTab === 'staff' && (
+          <StaffPerformance
+            appointments={appointments}
+            staffMembers={staffMembers}
+            catalog={catalog}
+            onSaveStaffMember={onSaveStaffMember}
+            onDeleteStaffMember={onDeleteStaffMember}
+            onDeleteStaffHistory={onDeleteStaffHistory}
+            onDeleteAppointment={onDelete}
+            onAssignAppointmentStaff={onAssignAppointmentStaff}
+          />
         )}
 
         {/* TAB: AGENDA DE TURNOS */}
         {activeTab === 'appointments' && (
           <div className="space-y-6 animate-in slide-in-from-bottom-5">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <h3 className="font-serif text-3xl">Agenda de Turnos y Pedidos</h3>
+              <div>
+                <h3 className="font-serif text-3xl">Agenda de Turnos y Pedidos</h3>
+                <p className="text-xs text-brand-400 mt-1">
+                  {pushSubscriptions.filter((s) => s.active).length} dispositivo(s) con
+                  notificaciones push de Supabase activas
+                </p>
+              </div>
               <div className="flex bg-brand-50 p-1 rounded-xl border border-brand-100">
                 {(['all', 'day', 'week', 'month'] as const).map((f) => (
                   <button
@@ -1066,10 +693,10 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                 {filteredAppointments.map((a) => (
                   <div
                     key={a.id}
-                    className={`bg-white p-6 rounded-[2rem] border-l-8 shadow-md flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6 transition-all ${
+                    className={`bg-white p-6 rounded-3xl border shadow-sm flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6 transition-all ${
                       a.status === AppointmentStatus.CANCELLED
-                        ? 'opacity-60 grayscale border-gray-400'
-                        : 'border-brand-900'
+                        ? 'opacity-60 grayscale border-brand-200 bg-brand-50/50'
+                        : 'border-brand-200'
                     }`}
                   >
                     <div className="flex-1 text-left w-full space-y-2">
@@ -1078,7 +705,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           {a.clientName}
                         </h4>
                         <span
-                          className={`text-[8px] font-black uppercase px-3 py-1 rounded-full text-white ${
+                          className={`text-[10px] font-bold uppercase px-2.5 py-0.5 rounded-md text-white ${
                             a.status === AppointmentStatus.CONFIRMED
                               ? 'bg-green-600'
                               : a.status === AppointmentStatus.IN_REVIEW
@@ -1092,20 +719,25 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                         >
                           {a.status}
                         </span>
-                        <span className="text-[9px] font-mono font-bold px-2.5 py-1 rounded-full bg-brand-50 text-brand-800 border border-brand-200">
+                        <span className="text-xs font-mono tabular-nums font-semibold text-brand-800">
                           {a.paymentMethod} · {formatCurrency(a.amount || 0)}
                         </span>
                       </div>
-                      <div className="flex flex-wrap gap-4 text-xs font-bold text-brand-400 uppercase">
+                      <div className="flex flex-wrap gap-4 text-xs font-semibold text-brand-400">
                         <span className="flex items-center gap-1">
-                          <CalendarIcon className="w-3 h-3" /> {a.date}
+                          <CalendarIcon className="w-3.5 h-3.5" /> {a.date}
                         </span>
-                        <span className="flex items-center gap-1">
-                          <Clock className="w-3 h-3" /> {a.time}hs
+                        <span className="flex items-center gap-1 font-mono tabular-nums">
+                          <Clock className="w-3.5 h-3.5" /> {a.time} hs
                         </span>
-                        <span className="flex items-center gap-1">
-                          <Sparkles className="w-3 h-3 text-gold-500" /> {a.service}
+                        <span className="flex items-center gap-1 text-brand-800">
+                          <Sparkles className="w-3.5 h-3.5 text-gold-500" /> {a.service}
                         </span>
+                        {a.phone && (
+                          <span className="flex items-center gap-1 font-mono tabular-nums text-brand-800">
+                            <Phone className="w-3.5 h-3.5 text-brand-400" /> {a.phone}
+                          </span>
+                        )}
                         {a.paymentReference && (
                           <span className="font-mono text-brand-800">
                             Ref: {a.paymentReference}
@@ -1117,12 +749,60 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           "{a.notes}"
                         </p>
                       )}
+                      {onAssignAppointmentStaff && staffMembers.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <label className="text-[11px] font-semibold text-brand-400 flex items-center gap-1">
+                            <UserCheck className="w-3.5 h-3.5 text-gold-600" /> Técnico:
+                          </label>
+                          <select
+                            value={a.staffId || ''}
+                            onChange={(e) => {
+                              const picked = staffMembers.find((m) => m.id === e.target.value);
+                              onAssignAppointmentStaff(
+                                a.id,
+                                picked?.id || '',
+                                picked?.name || '',
+                                a.serviceDurationMinutes
+                              );
+                            }}
+                            className="bg-brand-50 border border-brand-200 rounded-xl px-2.5 py-1.5 text-xs font-semibold text-brand-900"
+                          >
+                            <option value="">Sin asignar</option>
+                            {staffMembers.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name}
+                              </option>
+                            ))}
+                          </select>
+                          <label className="text-[11px] font-semibold text-brand-400 ml-1">
+                            Duración:
+                          </label>
+                          <select
+                            value={
+                              a.serviceDurationMinutes ||
+                              (a.service_id ? catalog[a.service_id]?.durationMinutes : undefined) ||
+                              90
+                            }
+                            onChange={(e) => {
+                              const mins = Number(e.target.value) || 90;
+                              onAssignAppointmentStaff(a.id, a.staffId, a.staffName, mins);
+                            }}
+                            className="bg-brand-50 border border-brand-200 rounded-xl px-2.5 py-1.5 text-xs font-mono tabular-nums font-semibold text-brand-900"
+                          >
+                            {[30, 45, 60, 75, 90, 105, 120, 150, 180].map((m) => (
+                              <option key={m} value={m}>
+                                {m} min
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
                     </div>
                     <div className="flex flex-wrap gap-2 w-full lg:w-auto">
                       {a.paymentProof && (
                         <button
                           onClick={() => setProofPreviewUrl(a.paymentProof!)}
-                          className="p-3 bg-amber-50 text-amber-700 rounded-xl hover:bg-amber-600 hover:text-white transition-all flex items-center gap-1.5 text-[8px] font-black uppercase"
+                          className="px-3 py-2.5 bg-amber-50 text-amber-800 rounded-xl hover:bg-amber-600 hover:text-white transition-all flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                         >
                           <ZoomIn className="w-4 h-4" /> Comprobante
                         </button>
@@ -1133,7 +813,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                             onClick={() =>
                               handleNotifyStatus(a, AppointmentStatus.IN_REVIEW)
                             }
-                            className="flex-1 lg:flex-none p-3 bg-orange-50 text-orange-600 rounded-xl hover:bg-orange-600 hover:text-white transition-all flex items-center justify-center gap-1.5 text-[8px] font-black uppercase"
+                            className="flex-1 lg:flex-none px-3 py-2.5 bg-orange-50 text-orange-700 rounded-xl hover:bg-orange-600 hover:text-white transition-all flex items-center justify-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                           >
                             <Clock className="w-4 h-4" /> Revisión
                           </button>
@@ -1141,7 +821,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                             onClick={() =>
                               handleNotifyStatus(a, AppointmentStatus.CONFIRMED)
                             }
-                            className="flex-1 lg:flex-none p-3 bg-green-50 text-green-600 rounded-xl hover:bg-green-600 hover:text-white transition-all flex items-center justify-center gap-1.5 text-[8px] font-black uppercase"
+                            className="flex-1 lg:flex-none px-3 py-2.5 bg-green-50 text-green-700 rounded-xl hover:bg-green-600 hover:text-white transition-all flex items-center justify-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                           >
                             <CheckCircle className="w-4 h-4" /> Confirmar
                           </button>
@@ -1149,7 +829,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                             onClick={() =>
                               handleNotifyStatus(a, AppointmentStatus.COMPLETED)
                             }
-                            className="flex-1 lg:flex-none p-3 bg-blue-50 text-blue-600 rounded-xl hover:bg-blue-600 hover:text-white transition-all flex items-center justify-center gap-1.5 text-[8px] font-black uppercase"
+                            className="flex-1 lg:flex-none px-3 py-2.5 bg-blue-50 text-blue-700 rounded-xl hover:bg-blue-600 hover:text-white transition-all flex items-center justify-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                           >
                             <Sparkles className="w-4 h-4" /> Finalizar
                           </button>
@@ -1157,24 +837,45 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                             onClick={() =>
                               handleNotifyStatus(a, AppointmentStatus.CANCELLED)
                             }
-                            className="flex-1 lg:flex-none p-3 bg-red-50 text-red-600 rounded-xl hover:bg-red-600 hover:text-white transition-all flex items-center justify-center gap-1.5 text-[8px] font-black uppercase"
+                            className="flex-1 lg:flex-none px-3 py-2.5 bg-red-50 text-red-700 rounded-xl hover:bg-red-600 hover:text-white transition-all flex items-center justify-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                           >
                             <X className="w-4 h-4" /> Cancelar
                           </button>
+                          {a.phone && (
+                            <a
+                              href={generateWhatsAppReminderLink(a)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3.5 py-2.5 bg-gold-500 text-white rounded-xl hover:bg-gold-600 transition-all flex items-center justify-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 shadow-sm"
+                              title={`Enviar recordatorio a ${a.clientName} (${a.phone})`}
+                            >
+                              <Bell className="w-4 h-4" /> Enviar recordatorio vía WhatsApp
+                            </a>
+                          )}
+                          {a.phone && onSendPushReminder && (
+                            <button
+                              type="button"
+                              onClick={() => onSendPushReminder(a)}
+                              className="px-3 py-2.5 bg-brand-900 text-white rounded-xl hover:bg-black transition-all flex items-center justify-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                              title={`Enviar alerta push Supabase a ${a.clientName}`}
+                            >
+                              <Send className="w-3.5 h-3.5 text-gold-400" /> Push Cita Próxima
+                            </button>
+                          )}
                         </>
                       )}
                       <a
                         href={generateWhatsAppLink(a, false, a.status, settings.businessPhone)}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="p-3 bg-[#25D366]/15 text-[#128C7E] rounded-xl hover:bg-[#25D366] hover:text-white transition-all flex items-center justify-center gap-1.5 text-[8px] font-black uppercase"
-                        title="Notificar por WhatsApp"
+                        className="px-3 py-2.5 bg-[#25D366]/15 text-[#128C7E] rounded-xl hover:bg-[#25D366] hover:text-white transition-all flex items-center justify-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                        title="Notificar estado por WhatsApp"
                       >
                         <MessageCircle className="w-4 h-4" /> WhatsApp
                       </a>
                       <button
                         onClick={() => onDelete(a.id)}
-                        className="p-3 bg-red-50 text-red-400 rounded-xl hover:bg-red-500 hover:text-white transition-all"
+                        className="p-2.5 bg-red-50 text-red-500 rounded-xl hover:bg-red-500 hover:text-white transition-all shrink-0"
                         title="Eliminar Permanentemente"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -1345,6 +1046,28 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                         >
                           Seña 50%
                         </button>
+                        {onDeletePayment &&
+                          (confirmDeletePaymentId === pay.id ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await onDeletePayment(pay.id);
+                                setConfirmDeletePaymentId(null);
+                              }}
+                              className="px-3 py-2.5 bg-red-600 text-white rounded-xl text-[9px] font-black uppercase"
+                            >
+                              Confirmar
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeletePaymentId(pay.id)}
+                              className="p-2.5 bg-red-50 text-red-600 rounded-xl hover:bg-red-600 hover:text-white transition-colors"
+                              title="Eliminar pago de prueba"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          ))}
                       </div>
                     </div>
                   </div>
@@ -1414,6 +1137,10 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                     client.preferredService ||
                     'Sin preferencia';
                   const waDigits = client.phone.replace(/\D/g, '');
+                  const clientApts = appointments.filter((a) =>
+                    phonesMatch(a.phone, client.phone)
+                  );
+                  const loyalty = computeClientLoyaltySummary(client, clientApts, catalog);
                   return (
                     <div
                       key={client.id}
@@ -1429,9 +1156,15 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                               <Phone className="w-3.5 h-3.5 text-gold-600" /> {client.phone}
                             </p>
                           </div>
-                          <span className="font-mono text-xs font-bold px-3 py-1 rounded-full bg-brand-50 text-brand-800 border border-brand-200">
-                            {client.totalVisits || 0} visitas
-                          </span>
+                          <div className="flex flex-col items-end gap-1">
+                            <span className="font-mono text-xs font-bold px-3 py-1 rounded-full bg-brand-50 text-brand-800 border border-brand-200">
+                              {clientApts.length} cita(s)
+                            </span>
+                            <span className="font-mono tabular-nums text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-gold-50 text-gold-700 border border-gold-200 flex items-center gap-1">
+                              <Award className="w-3 h-3" /> {loyalty.availablePoints}/
+                              {LOYALTY_FIRST_REDEMPTION_POINTS} pts
+                            </span>
+                          </div>
                         </div>
 
                         <div className="grid grid-cols-2 gap-2.5 text-xs bg-brand-50 p-3.5 rounded-2xl">
@@ -1461,10 +1194,11 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                           </div>
                           <div>
                             <span className="text-[10px] font-bold uppercase text-brand-400 block">
-                              Última Visita
+                              Fidelidad Diva
                             </span>
-                            <span className="font-semibold text-brand-800">
-                              {client.lastVisit || 'Pendiente'}
+                            <span className="font-mono tabular-nums font-semibold text-brand-900">
+                              {loyalty.availablePoints} pts · {loyalty.totalRedeemedCycles}{' '}
+                              {loyalty.totalRedeemedCycles === 1 ? 'canje' : 'canjes'}
                             </span>
                           </div>
                         </div>
@@ -1478,21 +1212,733 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
 
                       <div className="flex flex-wrap gap-2 pt-2 border-t border-brand-100">
                         <button
+                          type="button"
                           onClick={() => setEditingClient(client)}
-                          className="flex-1 py-2.5 px-4 bg-brand-900 text-white rounded-xl text-[10px] font-black uppercase tracking-wider hover:bg-black transition-colors flex items-center justify-center gap-1.5"
+                          className="flex-1 py-2.5 px-3 bg-brand-900 text-white rounded-xl text-[10px] font-black uppercase tracking-wider hover:bg-black transition-colors flex items-center justify-center gap-1.5"
                         >
                           <Edit2 className="w-3.5 h-3.5" /> Editar Ficha
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedLoyaltyClientId(client.id);
+                            setActiveTab('loyalty');
+                          }}
+                          className="py-2.5 px-3 bg-gold-500 text-brand-900 rounded-xl text-[10px] font-black uppercase tracking-wider hover:bg-gold-400 transition-colors flex items-center justify-center gap-1.5"
+                        >
+                          <Award className="w-3.5 h-3.5" /> Puntos
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInspectingClientHistory(client);
+                            setConfirmClearClientHistoryId(null);
+                            setConfirmDeleteClientProfileId(null);
+                            setConfirmDeleteAptId(null);
+                          }}
+                          className="py-2.5 px-3 bg-red-50 text-red-700 rounded-xl text-[10px] font-black uppercase tracking-wider hover:bg-red-100 transition-colors flex items-center justify-center gap-1.5"
+                          title="Ver y borrar historial de pruebas o ficha"
+                        >
+                          <History className="w-3.5 h-3.5" /> Historial / Borrar
                         </button>
                         {waDigits && (
                           <a
                             href={`https://api.whatsapp.com/send?phone=${waDigits}`}
                             target="_blank"
                             rel="noreferrer"
-                            className="py-2.5 px-4 bg-[#25D366] text-white rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5"
+                            className="py-2.5 px-3.5 bg-[#25D366] text-white rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5"
                           >
                             <MessageCircle className="w-3.5 h-3.5" /> WhatsApp
                           </a>
                         )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB: FIDELIDAD Y CANJES (EDICIÓN EXCLUSIVA ADMIN) */}
+        {activeTab === 'loyalty' && (() => {
+          const saveLoyaltyDraft = async (updated: ClientProfile, canjeLabel?: string) => {
+            if (onAdminLoyaltyUpdate) {
+              await onAdminLoyaltyUpdate(updated, canjeLabel);
+            } else if (onSaveClient) {
+              await onSaveClient(updated);
+            }
+          };
+
+          const q = loyaltySearch.trim().toLowerCase();
+          const loyaltyClients = clients.filter((c) => {
+            if (selectedLoyaltyClientId && c.id !== selectedLoyaltyClientId) return false;
+            if (!q) return true;
+            return (
+              c.fullName.toLowerCase().includes(q) ||
+              c.phone.toLowerCase().includes(q)
+            );
+          });
+
+          return (
+            <div className="space-y-6 animate-in slide-in-from-bottom-5">
+              <div className="bg-white p-6 rounded-[2rem] border border-brand-200 shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div>
+                  <span className="text-[11px] font-bold uppercase tracking-[0.2em] text-gold-600">
+                    Control Exclusivo de Administrador
+                  </span>
+                  <h3 className="font-serif text-2xl text-brand-900 mt-0.5">
+                    Fidelidad, Estado Canjeado y Reinicio de Cuentas
+                  </h3>
+                  <p className="text-xs text-brand-400 mt-1">
+                    La clienta solo puede consultar sus puntos. Desde aquí editas puntos, colocas{' '}
+                    <strong>CANJEADO</strong> al alcanzar el 1er canje ({LOYALTY_FIRST_REDEMPTION_POINTS} pts) y reinicias la cuenta por servicio o por clienta.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
+                  {selectedLoyaltyClientId && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedLoyaltyClientId(null)}
+                      className="px-4 py-2.5 bg-brand-50 border border-brand-200 text-brand-900 rounded-xl text-xs font-semibold hover:bg-brand-100"
+                    >
+                      Ver Todas las Clientas
+                    </button>
+                  )}
+                  <div className="relative flex-1 sm:w-64">
+                    <Search className="w-4 h-4 text-brand-300 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={loyaltySearch}
+                      onChange={(e) => {
+                        setLoyaltySearch(e.target.value);
+                        if (selectedLoyaltyClientId) setSelectedLoyaltyClientId(null);
+                      }}
+                      placeholder="Buscar clienta o WhatsApp..."
+                      className="w-full bg-brand-50 border border-brand-200 pl-10 pr-4 py-3 rounded-xl text-xs font-semibold outline-none focus:border-brand-900"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {loyaltyClients.length === 0 ? (
+                <div className="bg-white p-16 rounded-[2.5rem] border border-brand-200 text-center text-brand-400">
+                  <Award className="w-10 h-10 mx-auto mb-3 text-brand-200" />
+                  <p className="font-serif italic">
+                    No hay clientas registradas con ese criterio.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {loyaltyClients.map((client) => {
+                    const clientApts = appointments.filter((a) =>
+                      phonesMatch(a.phone, client.phone)
+                    );
+                    const summary = computeClientLoyaltySummary(client, clientApts, catalog);
+                    const globalDraft =
+                      globalPointEdits[client.id] ?? String(summary.availablePoints);
+                    const chosenNewServiceId =
+                      newServiceKeyMap[client.id] || sortedServices[0]?.id || '';
+
+                    return (
+                      <div
+                        key={client.id}
+                        className="bg-white p-6 md:p-7 rounded-[2rem] border border-brand-200 shadow-sm space-y-5"
+                      >
+                        {/* Cabecera de Clienta + Cuenta Global */}
+                        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border-b border-brand-100 pb-5">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              <h4 className="font-serif text-2xl text-brand-900">
+                                {client.fullName}
+                              </h4>
+                              <span
+                                className={`text-[11px] font-bold px-3 py-0.5 rounded-full ${
+                                  summary.firstRedemptionReady
+                                    ? 'bg-green-100 text-green-800'
+                                    : summary.totalRedeemedCycles > 0 &&
+                                      summary.availablePoints === 0
+                                    ? 'bg-brand-900 text-gold-400'
+                                    : 'bg-brand-50 text-brand-800 border border-brand-200'
+                                }`}
+                              >
+                                {summary.firstRedemptionReady
+                                  ? 'Meta 1er Canje Cumplida'
+                                  : summary.totalRedeemedCycles > 0 &&
+                                    summary.availablePoints === 0
+                                  ? 'CANJEADO · Cuenta en 0'
+                                  : `Nivel ${summary.tier}`}
+                              </span>
+                            </div>
+                            <p className="text-xs font-mono text-brand-400">
+                              {client.phone} · Puntos en ciclo:{' '}
+                              <strong className="text-brand-900">
+                                {summary.availablePoints}/{LOYALTY_FIRST_REDEMPTION_POINTS} pts
+                              </strong>{' '}
+                              · Canjes completados: <strong>{summary.totalRedeemedCycles}</strong>
+                            </p>
+                          </div>
+
+                          {/* Controles Globales de Clienta (Solo Admin) */}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const updated = adminAdjustClientGlobalPoints(
+                                  client,
+                                  clientApts,
+                                  Math.max(0, summary.availablePoints - 5),
+                                  catalog
+                                );
+                                await saveLoyaltyDraft(updated);
+                              }}
+                              className="px-2.5 py-2 bg-brand-50 border border-brand-200 rounded-xl text-xs font-bold text-brand-900 hover:bg-brand-100"
+                            >
+                              -5
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const updated = adminAdjustClientGlobalPoints(
+                                  client,
+                                  clientApts,
+                                  summary.availablePoints + 5,
+                                  catalog
+                                );
+                                await saveLoyaltyDraft(updated);
+                              }}
+                              className="px-2.5 py-2 bg-brand-50 border border-brand-200 rounded-xl text-xs font-bold text-brand-900 hover:bg-brand-100"
+                            >
+                              +5
+                            </button>
+                            <input
+                              type="number"
+                              min={0}
+                              value={globalDraft}
+                              onChange={(e) =>
+                                setGlobalPointEdits((prev) => ({
+                                  ...prev,
+                                  [client.id]: e.target.value
+                                }))
+                              }
+                              className="w-20 bg-brand-50 border border-brand-200 px-2.5 py-2 rounded-xl text-xs font-mono tabular-nums font-bold text-brand-900 text-center"
+                            />
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const num = Math.max(0, Number(globalDraft) || 0);
+                                const updated = adminAdjustClientGlobalPoints(
+                                  client,
+                                  clientApts,
+                                  num,
+                                  catalog
+                                );
+                                await saveLoyaltyDraft(updated);
+                              }}
+                              className="px-3.5 py-2 bg-brand-900 text-white rounded-xl text-xs font-semibold hover:bg-black"
+                            >
+                              Guardar Total
+                            </button>
+
+                            {confirmResetClientId === client.id ? (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const updated = adminRedeemAndResetClientAccount(
+                                    client,
+                                    clientApts,
+                                    catalog
+                                  );
+                                  await saveLoyaltyDraft(
+                                    updated,
+                                    'Cuenta general marcada CANJEADO y reiniciada a 0 pts'
+                                  );
+                                  setConfirmResetClientId(null);
+                                  setGlobalPointEdits((prev) => ({
+                                    ...prev,
+                                    [client.id]: '0'
+                                  }));
+                                }}
+                                className="px-3.5 py-2 bg-green-700 text-white rounded-xl text-xs font-bold hover:bg-green-800"
+                              >
+                                Confirmar Canjeado y Reiniciar a 0
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmResetClientId(client.id)}
+                                className="px-3.5 py-2 bg-gold-500 text-brand-900 rounded-xl text-xs font-bold hover:bg-gold-400 flex items-center gap-1.5"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" /> Marcar Canjeado y Reiniciar Cuenta
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Desglose por Servicio (Editable + Canjeado/Reinicio individual por servicio) */}
+                        <div className="space-y-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <p className="text-xs font-bold uppercase tracking-wider text-brand-400">
+                              Cuentas por Servicio ({summary.serviceBreakdown.length})
+                            </p>
+                            {sortedServices.length > 0 && (
+                              <div className="flex items-center gap-2">
+                                <select
+                                  value={chosenNewServiceId}
+                                  onChange={(e) =>
+                                    setNewServiceKeyMap((prev) => ({
+                                      ...prev,
+                                      [client.id]: e.target.value
+                                    }))
+                                  }
+                                  className="bg-brand-50 border border-brand-200 rounded-xl px-3 py-1.5 text-xs font-semibold text-brand-900"
+                                >
+                                  {sortedServices.map((srv) => (
+                                    <option key={srv.id} value={srv.id}>
+                                      {srv.title}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const srv = catalog[chosenNewServiceId];
+                                    if (!srv) return;
+                                    const existingRow = summary.serviceBreakdown.find(
+                                      (r) => r.serviceKey === srv.id
+                                    );
+                                    const updated = adminAdjustServicePoints(
+                                      client,
+                                      clientApts,
+                                      srv.id,
+                                      srv.title,
+                                      (existingRow?.currentPoints || 0) + 10,
+                                      catalog
+                                    );
+                                    await saveLoyaltyDraft(updated);
+                                  }}
+                                  className="px-3 py-1.5 bg-brand-50 border border-brand-200 text-brand-900 rounded-xl text-xs font-semibold hover:bg-brand-100 whitespace-nowrap"
+                                >
+                                  +10 pts a servicio
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {summary.serviceBreakdown.length === 0 ? (
+                            <p className="text-xs text-brand-400 italic bg-brand-50 p-4 rounded-2xl">
+                              Esta clienta aún no tiene servicios contabilizados. Usa "+10 pts a servicio" arriba o finaliza una cita en Agenda.
+                            </p>
+                          ) : (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                              {summary.serviceBreakdown.map((svc) => {
+                                const editKey = `${client.id}::${svc.serviceKey}`;
+                                const svcDraft =
+                                  servicePointEdits[editKey] ?? String(svc.currentPoints);
+
+                                return (
+                                  <div
+                                    key={svc.serviceKey}
+                                    className={`p-4 rounded-2xl border space-y-3 ${
+                                      svc.status === 'CANJEADO'
+                                        ? 'bg-green-50/70 border-green-300'
+                                        : svc.status === 'LISTO_CANJE'
+                                        ? 'bg-amber-50/70 border-gold-400'
+                                        : 'bg-brand-50 border-brand-200'
+                                    }`}
+                                  >
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="min-w-0">
+                                        <p className="font-serif text-lg text-brand-900 truncate">
+                                          {svc.serviceTitle}
+                                        </p>
+                                        <p className="text-[11px] font-mono tabular-nums text-brand-400">
+                                          {svc.currentPoints}/{LOYALTY_FIRST_REDEMPTION_POINTS} pts ·{' '}
+                                          {svc.redeemedCycles} canje(s) realizados
+                                        </p>
+                                      </div>
+                                      <span
+                                        className={`text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 ${
+                                          svc.status === 'CANJEADO'
+                                            ? 'bg-green-700 text-white'
+                                            : svc.status === 'LISTO_CANJE'
+                                            ? 'bg-gold-500 text-brand-900'
+                                            : 'bg-white text-brand-800 border border-brand-200'
+                                        }`}
+                                      >
+                                        {svc.status === 'CANJEADO'
+                                          ? 'CANJEADO'
+                                          : svc.status === 'LISTO_CANJE'
+                                          ? 'Listo 1er Canje'
+                                          : 'Acumulando'}
+                                      </span>
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          const updated = adminAdjustServicePoints(
+                                            client,
+                                            clientApts,
+                                            svc.serviceKey,
+                                            svc.serviceTitle,
+                                            Math.max(0, svc.currentPoints - 5),
+                                            catalog
+                                          );
+                                          await saveLoyaltyDraft(updated);
+                                        }}
+                                        className="px-2 py-1.5 bg-white border border-brand-200 rounded-lg text-xs font-bold text-brand-900"
+                                      >
+                                        -5
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          const updated = adminAdjustServicePoints(
+                                            client,
+                                            clientApts,
+                                            svc.serviceKey,
+                                            svc.serviceTitle,
+                                            svc.currentPoints + 5,
+                                            catalog
+                                          );
+                                          await saveLoyaltyDraft(updated);
+                                        }}
+                                        className="px-2 py-1.5 bg-white border border-brand-200 rounded-lg text-xs font-bold text-brand-900"
+                                      >
+                                        +5
+                                      </button>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        value={svcDraft}
+                                        onChange={(e) =>
+                                          setServicePointEdits((prev) => ({
+                                            ...prev,
+                                            [editKey]: e.target.value
+                                          }))
+                                        }
+                                        className="w-16 bg-white border border-brand-200 px-2 py-1.5 rounded-lg text-xs font-mono tabular-nums font-bold text-center"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          const num = Math.max(0, Number(svcDraft) || 0);
+                                          const updated = adminAdjustServicePoints(
+                                            client,
+                                            clientApts,
+                                            svc.serviceKey,
+                                            svc.serviceTitle,
+                                            num,
+                                            catalog
+                                          );
+                                          await saveLoyaltyDraft(updated);
+                                        }}
+                                        className="px-2.5 py-1.5 bg-brand-900 text-white rounded-lg text-[11px] font-semibold"
+                                      >
+                                        Guardar
+                                      </button>
+
+                                      {confirmResetServiceKey === editKey ? (
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            const updated = adminRedeemAndResetService(
+                                              client,
+                                              clientApts,
+                                              svc.serviceKey,
+                                              svc.serviceTitle,
+                                              catalog
+                                            );
+                                            await saveLoyaltyDraft(
+                                              updated,
+                                              `${svc.serviceTitle}: CANJEADO y cuenta reiniciada a 0 pts`
+                                            );
+                                            setConfirmResetServiceKey(null);
+                                            setServicePointEdits((prev) => ({
+                                              ...prev,
+                                              [editKey]: '0'
+                                            }));
+                                          }}
+                                          className="px-3 py-1.5 bg-green-700 text-white rounded-lg text-[11px] font-bold ml-auto"
+                                        >
+                                          Confirmar Canjeado
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmResetServiceKey(editKey)}
+                                          className="px-3 py-1.5 bg-gold-500 text-brand-900 rounded-lg text-[11px] font-bold hover:bg-gold-400 ml-auto flex items-center gap-1"
+                                        >
+                                          <CheckCircle className="w-3 h-3" /> Canjeado y Reiniciar
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* TAB: INVENTARIO DE INSUMOS */}
+        {activeTab === 'inventory' && (
+          <div className="space-y-6 animate-in slide-in-from-bottom-5">
+            {/* Resumen de Stock */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="bg-white p-6 rounded-3xl border border-brand-200">
+                <p className="text-xs font-semibold text-brand-400">Total de Insumos</p>
+                <p className="text-3xl font-mono tabular-nums font-bold text-brand-900 mt-2">
+                  {inventory.length}
+                </p>
+              </div>
+              <div className="bg-white p-6 rounded-3xl border border-brand-200">
+                <p className="text-xs font-semibold text-brand-400">Stock Bajo / Reponer</p>
+                <p
+                  className={`text-3xl font-mono tabular-nums font-bold mt-2 ${
+                    lowStockItems.length > 0 ? 'text-amber-700' : 'text-green-700'
+                  }`}
+                >
+                  {lowStockItems.length}
+                </p>
+              </div>
+              <div className="bg-brand-900 text-white p-6 rounded-3xl">
+                <p className="text-xs font-semibold text-gold-400">Sin Stock (Agotados)</p>
+                <p
+                  className={`text-3xl font-mono tabular-nums font-bold mt-2 ${
+                    outOfStockCount > 0 ? 'text-red-300' : 'text-white'
+                  }`}
+                >
+                  {outOfStockCount}
+                </p>
+              </div>
+            </div>
+
+            {/* Controles y Filtros */}
+            <div className="bg-white p-5 md:p-6 rounded-3xl border border-brand-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-4 h-4 text-brand-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="Buscar insumo, categoría, servicio o proveedor..."
+                  value={inventorySearch}
+                  onChange={(e) => setInventorySearch(e.target.value)}
+                  className="w-full pl-10 pr-4 py-2.5 bg-brand-50 border border-brand-200 rounded-xl text-xs font-medium outline-none focus:border-brand-900"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex bg-brand-50 p-1 rounded-xl border border-brand-200">
+                  {([
+                    { id: 'all', label: 'Todos' },
+                    { id: 'low', label: `Stock Bajo (${lowStockItems.length})` },
+                    { id: 'ok', label: 'Óptimo' }
+                  ] as const).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setInventoryFilter(f.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        inventoryFilter === f.id
+                          ? 'bg-brand-900 text-white'
+                          : 'text-brand-800 hover:text-brand-900'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                {onRestoreDefaultInventory && (
+                  <button
+                    type="button"
+                    onClick={onRestoreDefaultInventory}
+                    className="flex items-center gap-1.5 px-3.5 py-2.5 bg-brand-50 border border-brand-200 text-brand-900 rounded-xl text-xs font-semibold hover:bg-brand-100 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Restaurar Base
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditingInventory({
+                      id: `INV-${generateId()}`,
+                      name: '',
+                      category: INVENTORY_CATEGORIES[0],
+                      serviceType: sortedServices[0]?.title || '',
+                      currentStock: 5,
+                      minStock: 2,
+                      unit: 'unidades',
+                      supplier: '',
+                      notes: ''
+                    })
+                  }
+                  className="flex items-center gap-1.5 px-4 py-2.5 bg-brand-900 text-white rounded-xl text-xs font-semibold hover:bg-black transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-4 h-4 text-gold-400" /> Nuevo Insumo
+                </button>
+              </div>
+            </div>
+
+            {/* Lista de Insumos */}
+            {filteredInventory.length === 0 ? (
+              <div className="bg-white p-16 rounded-3xl border border-brand-200 text-center space-y-2">
+                <Package className="w-10 h-10 text-brand-300 mx-auto" />
+                <p className="font-serif text-xl text-brand-900">
+                  No hay insumos que coincidan con el filtro
+                </p>
+                <p className="text-xs text-brand-400">
+                  Agrega un nuevo insumo o cambia los filtros para ver todo el inventario.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                {filteredInventory.map((item) => {
+                  const isOut = item.currentStock <= 0;
+                  const isLow = item.currentStock <= item.minStock;
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-6 rounded-3xl border flex flex-col justify-between gap-4 transition-colors ${
+                        isOut
+                          ? 'bg-red-50/40 border-red-300'
+                          : isLow
+                          ? 'bg-amber-50/40 border-amber-300'
+                          : 'bg-white border-brand-200'
+                      }`}
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-semibold text-gold-600">
+                              {item.category}
+                              {item.serviceType ? ` · ${item.serviceType}` : ''}
+                            </p>
+                            <h4 className="font-serif text-xl text-brand-900 mt-0.5 leading-snug">
+                              {item.name}
+                            </h4>
+                          </div>
+                          <span
+                            className={`text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                              isOut
+                                ? 'text-red-700'
+                                : isLow
+                                ? 'text-amber-800'
+                                : 'text-green-700'
+                            }`}
+                          >
+                            {isOut ? 'Agotado' : isLow ? 'Stock bajo' : 'Stock óptimo'}
+                          </span>
+                        </div>
+
+                        <div className="flex items-baseline justify-between pt-2 border-t border-brand-100">
+                          <div>
+                            <p className="text-[11px] text-brand-400">Disponible</p>
+                            <p
+                              className={`text-2xl font-mono tabular-nums font-bold ${
+                                isOut
+                                  ? 'text-red-700'
+                                  : isLow
+                                  ? 'text-amber-800'
+                                  : 'text-brand-900'
+                              }`}
+                            >
+                              {item.currentStock}{' '}
+                              <span className="text-xs font-sans font-medium text-brand-400">
+                                {item.unit}
+                              </span>
+                            </p>
+                          </div>
+                          <div className="text-right">
+                            <p className="text-[11px] text-brand-400">Alerta mínimo</p>
+                            <p className="text-sm font-mono tabular-nums font-semibold text-brand-800">
+                              {item.minStock} {item.unit}
+                            </p>
+                          </div>
+                        </div>
+
+                        {(item.supplier || item.notes) && (
+                          <div className="text-xs text-brand-800 space-y-1 bg-brand-50/70 px-3 py-2.5 rounded-2xl">
+                            {item.supplier && (
+                              <p className="truncate">
+                                <span className="text-brand-400">Proveedor:</span> {item.supplier}
+                              </p>
+                            )}
+                            {item.notes && <p className="italic text-brand-800">{item.notes}</p>}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-brand-100">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleQuickAdjustStock(item, -1)}
+                            disabled={item.currentStock <= 0}
+                            className="p-2 bg-brand-50 border border-brand-200 rounded-lg text-brand-900 hover:bg-brand-100 disabled:opacity-40"
+                            title="Descontar 1 unidad"
+                          >
+                            <Minus className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleQuickAdjustStock(item, 1)}
+                            className="p-2 bg-brand-50 border border-brand-200 rounded-lg text-brand-900 hover:bg-brand-100"
+                            title="Sumar 1 unidad"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleQuickAdjustStock(item, 5)}
+                            className="px-2.5 py-1.5 bg-brand-900 text-white rounded-lg text-xs font-semibold hover:bg-black whitespace-nowrap"
+                            title="Reponer 5 unidades"
+                          >
+                            +5
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setEditingInventory(item)}
+                            className="px-3 py-1.5 bg-brand-50 border border-brand-200 text-brand-900 rounded-lg text-xs font-semibold hover:bg-brand-100 flex items-center gap-1"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" /> Editar
+                          </button>
+                          {onDeleteInventoryItem &&
+                            (confirmDeleteInventoryId === item.id ? (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await onDeleteInventoryItem(item.id);
+                                  setConfirmDeleteInventoryId(null);
+                                }}
+                                className="px-2.5 py-1.5 bg-red-600 text-white rounded-lg text-xs font-semibold"
+                              >
+                                Confirmar
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteInventoryId(item.id)}
+                                className="p-2 bg-red-50 text-red-600 rounded-lg hover:bg-red-600 hover:text-white transition-colors"
+                                title="Eliminar insumo"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            ))}
+                        </div>
                       </div>
                     </div>
                   );
@@ -2316,6 +2762,10 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
                     allergiesNotes: editingClient.allergiesNotes?.trim() || undefined,
                     totalVisits: editingClient.totalVisits || 0,
                     totalSpent: editingClient.totalSpent || 0,
+                    loyaltyPoints: editingClient.loyaltyPoints ?? 0,
+                    loyaltyPointsRedeemed: editingClient.loyaltyPointsRedeemed ?? 0,
+                    loyaltyVouchers: editingClient.loyaltyVouchers || [],
+                    loyaltyServiceCycles: editingClient.loyaltyServiceCycles || {},
                     lastVisit: editingClient.lastVisit,
                     createdAt: editingClient.createdAt || Date.now(),
                     updatedAt: Date.now()
@@ -2331,6 +2781,334 @@ const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         </div>
       )}
+
+      {/* MODAL CREAR / EDITAR INSUMO DE INVENTARIO */}
+      {editingInventory && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center bg-brand-900/90 backdrop-blur-xl p-4 overflow-y-auto">
+          <div className="bg-white w-full max-w-xl rounded-[2.5rem] shadow-2xl p-6 md:p-8 space-y-5 my-auto animate-in zoom-in duration-200">
+            <div className="flex items-center justify-between border-b border-brand-100 pb-4">
+              <h3 className="font-serif text-2xl text-brand-900">
+                {inventory.some((i) => i.id === editingInventory.id)
+                  ? 'Editar Insumo'
+                  : 'Nuevo Insumo de Inventario'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingInventory(null)}
+                className="p-2 text-brand-400 hover:text-brand-900"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1 sm:col-span-2">
+                <label className="text-xs font-semibold text-brand-400">
+                  Nombre del Insumo *
+                </label>
+                <input
+                  type="text"
+                  placeholder="Ej: Top Coat Brillo Intenso UV"
+                  className="w-full bg-brand-50 border border-brand-200 p-3 rounded-xl font-semibold text-sm"
+                  value={editingInventory.name || ''}
+                  onChange={(e) =>
+                    setEditingInventory({ ...editingInventory, name: e.target.value })
+                  }
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-brand-400">Categoría</label>
+                <select
+                  className="w-full bg-brand-50 border border-brand-200 p-3 rounded-xl text-sm font-semibold"
+                  value={editingInventory.category || INVENTORY_CATEGORIES[0]}
+                  onChange={(e) =>
+                    setEditingInventory({ ...editingInventory, category: e.target.value })
+                  }
+                >
+                  {INVENTORY_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-brand-400">
+                  Servicio Asociado
+                </label>
+                <select
+                  className="w-full bg-brand-50 border border-brand-200 p-3 rounded-xl text-sm font-semibold"
+                  value={editingInventory.serviceType || ''}
+                  onChange={(e) =>
+                    setEditingInventory({
+                      ...editingInventory,
+                      serviceType: e.target.value
+                    })
+                  }
+                >
+                  <option value="">Uso General</option>
+                  {sortedServices.map((srv) => (
+                    <option key={srv.id} value={srv.title}>
+                      {srv.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-brand-400">
+                  Stock Actual
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  className="w-full bg-brand-50 border border-brand-200 p-3 rounded-xl font-mono tabular-nums font-bold text-sm"
+                  value={editingInventory.currentStock ?? 0}
+                  onChange={(e) =>
+                    setEditingInventory({
+                      ...editingInventory,
+                      currentStock: Math.max(0, Number(e.target.value))
+                    })
+                  }
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-brand-400">
+                  Stock Mínimo de Alerta
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  className="w-full bg-brand-50 border border-brand-200 p-3 rounded-xl font-mono tabular-nums font-bold text-sm"
+                  value={editingInventory.minStock ?? 2}
+                  onChange={(e) =>
+                    setEditingInventory({
+                      ...editingInventory,
+                      minStock: Math.max(0, Number(e.target.value))
+                    })
+                  }
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-brand-400">Unidad</label>
+                <input
+                  type="text"
+                  placeholder="frascos, cajas, potes, litros..."
+                  className="w-full bg-brand-50 border border-brand-200 p-3 rounded-xl text-sm"
+                  value={editingInventory.unit || ''}
+                  onChange={(e) =>
+                    setEditingInventory({ ...editingInventory, unit: e.target.value })
+                  }
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-brand-400">Proveedor</label>
+                <input
+                  type="text"
+                  placeholder="Ej: Nails Pro Import"
+                  className="w-full bg-brand-50 border border-brand-200 p-3 rounded-xl text-sm"
+                  value={editingInventory.supplier || ''}
+                  onChange={(e) =>
+                    setEditingInventory({ ...editingInventory, supplier: e.target.value })
+                  }
+                />
+              </div>
+
+              <div className="space-y-1 sm:col-span-2">
+                <label className="text-xs font-semibold text-brand-400">
+                  Notas de Reposición
+                </label>
+                <textarea
+                  rows={2}
+                  placeholder="Tonos faltantes, numeración o detalle de compra..."
+                  className="w-full bg-brand-50 border border-brand-200 p-3 rounded-xl text-sm resize-none"
+                  value={editingInventory.notes || ''}
+                  onChange={(e) =>
+                    setEditingInventory({ ...editingInventory, notes: e.target.value })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="flex gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingInventory(null)}
+                className="flex-1 py-3.5 bg-brand-50 rounded-2xl font-semibold text-xs text-brand-900"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                disabled={!editingInventory.name?.trim()}
+                onClick={async () => {
+                  if (!onSaveInventoryItem || !editingInventory.name?.trim()) return;
+                  const record: InventoryItem = {
+                    id: editingInventory.id || `INV-${generateId()}`,
+                    name: editingInventory.name.trim(),
+                    category: editingInventory.category || INVENTORY_CATEGORIES[0],
+                    serviceType: editingInventory.serviceType?.trim() || undefined,
+                    currentStock: Math.max(0, Number(editingInventory.currentStock) || 0),
+                    minStock: Math.max(0, Number(editingInventory.minStock) || 0),
+                    unit: editingInventory.unit?.trim() || 'unidades',
+                    supplier: editingInventory.supplier?.trim() || undefined,
+                    notes: editingInventory.notes?.trim() || undefined,
+                    updatedAt: Date.now()
+                  };
+                  await onSaveInventoryItem(record);
+                  setEditingInventory(null);
+                }}
+                className="flex-1 py-3.5 bg-brand-900 text-white rounded-2xl font-semibold text-xs hover:bg-black disabled:opacity-50"
+              >
+                Guardar Insumo
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL HISTORIAL DE CLIENTA Y BORRADO DE PRUEBAS */}
+      {inspectingClientHistory && (() => {
+        const liveClient =
+          clients.find((c) => c.id === inspectingClientHistory.id) ||
+          inspectingClientHistory;
+        const clientApts = appointments.filter(
+          (a) => a.clientId === liveClient.id || phonesMatch(a.phone, liveClient.phone)
+        );
+        return (
+          <div className="fixed inset-0 z-[130] flex items-center justify-center bg-brand-900/90 backdrop-blur-xl p-4 overflow-y-auto">
+            <div className="bg-white w-full max-w-2xl rounded-[2.5rem] shadow-2xl p-6 md:p-8 space-y-5 my-auto animate-in zoom-in duration-200">
+              <div className="flex items-start justify-between gap-4 border-b border-brand-100 pb-4">
+                <div>
+                  <p className="text-xs font-semibold text-gold-600">
+                    Historial Individual · Borrado Directo sin entrar a Supabase
+                  </p>
+                  <h3 className="font-serif text-2xl text-brand-900">
+                    {liveClient.fullName}
+                  </h3>
+                  <p className="text-xs font-mono text-brand-400 mt-0.5">
+                    {liveClient.phone} · {clientApts.length} cita(s) registradas
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectingClientHistory(null)}
+                  className="p-2 text-brand-400 hover:text-brand-900"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="max-h-[320px] overflow-y-auto space-y-2.5 pr-1">
+                {clientApts.length === 0 ? (
+                  <p className="text-center py-10 text-xs text-brand-400">
+                    No quedan citas ni historial pendiente para esta clienta.
+                  </p>
+                ) : (
+                  clientApts.map((apt) => (
+                    <div
+                      key={apt.id}
+                      className="p-3.5 rounded-2xl bg-brand-50 border border-brand-200 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-brand-900 truncate">
+                          {apt.service}
+                        </p>
+                        <p className="text-[11px] font-mono tabular-nums text-brand-400">
+                          {apt.date} {apt.time} hs · {apt.status} ·{' '}
+                          {formatCurrency(apt.amount || 0)}
+                          {apt.staffName ? ` · ${apt.staffName}` : ''}
+                        </p>
+                      </div>
+                      {confirmDeleteAptId === apt.id ? (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await onDelete(apt.id);
+                            setConfirmDeleteAptId(null);
+                          }}
+                          className="px-3 py-1.5 bg-red-600 text-white rounded-lg text-[11px] font-bold shrink-0"
+                        >
+                          Confirmar Borrar
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteAptId(apt.id)}
+                          className="p-2 bg-red-50 text-red-600 rounded-lg hover:bg-red-600 hover:text-white transition-colors shrink-0"
+                          title="Eliminar esta cita de prueba"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-brand-100">
+                {onDeleteClientHistory &&
+                  (confirmClearClientHistoryId === liveClient.id ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await onDeleteClientHistory(liveClient.id, liveClient.phone);
+                        setConfirmClearClientHistoryId(null);
+                      }}
+                      className="px-4 py-2.5 bg-red-600 text-white rounded-xl text-xs font-bold"
+                    >
+                      Confirmar Borrar Todo el Historial y Reiniciar Puntos
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearClientHistoryId(liveClient.id)}
+                      className="px-4 py-2.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs font-bold hover:bg-amber-100 flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> Borrar Historial de Prueba
+                    </button>
+                  ))}
+
+                {onDeleteClientProfile &&
+                  (confirmDeleteClientProfileId === liveClient.id ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await onDeleteClientProfile(liveClient.id, liveClient.phone);
+                        setConfirmDeleteClientProfileId(null);
+                        setInspectingClientHistory(null);
+                      }}
+                      className="px-4 py-2.5 bg-red-700 text-white rounded-xl text-xs font-bold"
+                    >
+                      Confirmar Eliminar Ficha Completa
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteClientProfileId(liveClient.id)}
+                      className="px-4 py-2.5 bg-red-50 text-red-700 rounded-xl text-xs font-bold hover:bg-red-100 flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Eliminar Ficha Completa
+                    </button>
+                  ))}
+
+                <button
+                  type="button"
+                  onClick={() => setInspectingClientHistory(null)}
+                  className="px-5 py-2.5 bg-brand-900 text-white rounded-xl text-xs font-semibold ml-auto"
+                >
+                  Cerrar
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* MODAL PREVIEW COMPROBANTE */}
       {proofPreviewUrl && (

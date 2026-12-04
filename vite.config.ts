@@ -10,6 +10,7 @@ export default defineConfig(({ mode }) => {
         port: 3000,
         host: '0.0.0.0',
         hmr: false,
+        ws: false,
       },
       plugins: [
         react(),
@@ -20,7 +21,8 @@ export default defineConfig(({ mode }) => {
             'apple-touch-icon.png',
             'pwa-192x192.png',
             'pwa-512x512.png',
-            'pwa-maskable-512x512.png'
+            'pwa-maskable-512x512.png',
+            'sw-notifications.js'
           ],
           manifest: {
             id: '/',
@@ -55,6 +57,7 @@ export default defineConfig(({ mode }) => {
             ]
           },
           workbox: {
+            importScripts: ['/sw-notifications.js'],
             maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
             globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
             runtimeCaching: [
@@ -95,8 +98,6 @@ export default defineConfig(({ mode }) => {
         })
       ],
       define: {
-        'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY),
-        'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
         'import.meta.env.VITE_SUPABASE_URL': JSON.stringify(env.SUPABASE_URL),
         'import.meta.env.VITE_SUPABASE_ANON_KEY': JSON.stringify(env.SUPABASE_ANON_KEY),
         'import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY': JSON.stringify(env.STRIPE_PUBLISHABLE_KEY),

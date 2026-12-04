@@ -19,7 +19,10 @@ import {
   QrCode,
   CheckCircle2,
   Calendar,
-  ShoppingBag
+  ShoppingBag,
+  Award,
+  UserCheck,
+  ShieldCheck as ShieldIcon
 } from 'lucide-react';
 import {
   PaymentMethod,
@@ -30,19 +33,29 @@ import {
   CatalogItem,
   ClientProfile,
   FavoriteBooking,
-  AppSettings
+  AppSettings,
+  StaffMember
 } from '../types';
-import { BANKING_DETAILS, NAIL_SHAPES, PAYMENT_METHODS } from '../constants';
+import {
+  BANKING_DETAILS,
+  LOYALTY_FIRST_REDEMPTION_POINTS,
+  NAIL_SHAPES,
+  PAYMENT_METHODS
+} from '../constants';
 import { generateId, formatCurrency, formatDate, generateTimeSlots } from '../utils';
 import { uploadImageAsset } from '../src/lib/database';
+import { computeClientLoyaltySummary } from '../src/lib/loyalty';
+import { phonesMatch } from '../src/lib/supabaseMessaging';
 
 interface BookingFormProps {
   onCreateOrder: (appointment: Appointment, payment: PaymentRecord) => Promise<void>;
   onRefreshSlots?: () => Promise<void>;
   preSelectedService?: string;
+  preSelectedPhone?: string;
   catalog: Record<string, CatalogItem>;
   existingAppointments: Appointment[];
   clients?: ClientProfile[];
+  staffMembers?: StaffMember[];
   favorites: Record<string, FavoriteBooking>;
   settings: AppSettings;
 }
@@ -77,9 +90,11 @@ const BookingForm: React.FC<BookingFormProps> = ({
   onCreateOrder,
   onRefreshSlots,
   preSelectedService,
+  preSelectedPhone,
   catalog,
   existingAppointments = [],
   clients = [],
+  staffMembers = [],
   favorites = {},
   settings
 }) => {
@@ -96,6 +111,11 @@ const BookingForm: React.FC<BookingFormProps> = ({
       .sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99));
   }, [catalog]);
 
+  const activeStaff = useMemo(
+    () => staffMembers.filter((m) => m.active !== false),
+    [staffMembers]
+  );
+
   const [formData, setFormData] = useState({
     name: '',
     email: '',
@@ -103,6 +123,7 @@ const BookingForm: React.FC<BookingFormProps> = ({
     time: '',
     service: activeServices[0]?.id || Object.keys(catalog)[0] || '',
     nailShape: 'Almendra',
+    staffId: '',
     payment: PaymentMethod.TRANSFER,
     paymentMode: 'full' as 'full' | 'deposit',
     payerName: '',
@@ -127,15 +148,40 @@ const BookingForm: React.FC<BookingFormProps> = ({
     }
   }, [preSelectedService, catalog, activeServices, formData.service]);
 
+  useEffect(() => {
+    if (preSelectedPhone) {
+      const targetClient = clients.find((c) => phonesMatch(c.phone, preSelectedPhone));
+      setFormData((prev) => ({
+        ...prev,
+        phone: preSelectedPhone,
+        name: targetClient?.fullName || prev.name,
+        email: targetClient?.email || prev.email,
+        nailShape: targetClient?.nailShape || prev.nailShape,
+        payment: targetClient?.preferredPayment || prev.payment
+      }));
+      if (targetClient) {
+        setAppliedFichaId(targetClient.id);
+      }
+    }
+  }, [preSelectedPhone, clients]);
+
   const matchedFicha = useMemo(() => {
     const cleanPhone = formData.phone.replace(/\D/g, '');
     if (cleanPhone.length >= 6) {
       return (
-        clients.find((c) => c.phone.replace(/\D/g, '') === cleanPhone) || null
+        clients.find((c) => phonesMatch(c.phone, formData.phone)) || null
       );
     }
     return null;
   }, [clients, formData.phone]);
+
+  const loyaltySummary = useMemo(() => {
+    if (!matchedFicha) return null;
+    const clientApts = existingAppointments.filter((a) =>
+      phonesMatch(a.phone, matchedFicha.phone)
+    );
+    return computeClientLoyaltySummary(matchedFicha, clientApts, catalog);
+  }, [matchedFicha, existingAppointments, catalog]);
 
   const clientFavorite = useMemo(() => {
     const cleanPhone = formData.phone.replace(/\D/g, '');
@@ -174,17 +220,12 @@ const BookingForm: React.FC<BookingFormProps> = ({
 
   const selectedServiceObj = catalog[formData.service] || activeServices[0];
   const servicePrice = selectedServiceObj?.price || 0;
+  const finalPrice = servicePrice;
   const amountToPay =
-    formData.payment === PaymentMethod.CASH || formData.payment === PaymentMethod.CARD
-      ? formData.paymentMode === 'deposit'
-        ? Math.round(servicePrice * 0.5)
-        : servicePrice
-      : formData.paymentMode === 'deposit'
-      ? Math.round(servicePrice * 0.5)
-      : servicePrice;
+    formData.paymentMode === 'deposit' ? Math.round(finalPrice * 0.5) : finalPrice;
 
   const remainingBalance =
-    formData.paymentMode === 'deposit' ? Math.max(0, servicePrice - amountToPay) : 0;
+    formData.paymentMode === 'deposit' ? Math.max(0, finalPrice - amountToPay) : 0;
 
   const dynamicTimeSlots = useMemo(
     () => generateTimeSlots(settings?.slotInterval || 90),
@@ -323,6 +364,10 @@ const BookingForm: React.FC<BookingFormProps> = ({
           ? 'Tarjeta / POS en Studio'
           : 'Efectivo en Studio';
 
+      const chosenStaff = activeStaff.find((m) => m.id === formData.staffId);
+      const fallbackLeadStaff = !chosenStaff && activeStaff.length === 1 ? activeStaff[0] : undefined;
+      const assignedStaff = chosenStaff || fallbackLeadStaff;
+
       const newAppointment: Appointment = {
         id: appointmentId,
         service_id: selectedServiceObj.id,
@@ -330,7 +375,10 @@ const BookingForm: React.FC<BookingFormProps> = ({
         date: formData.date,
         time: formData.time,
         status: initialAppointmentStatus,
-        amount: servicePrice,
+        amount: finalPrice,
+        staffId: assignedStaff?.id,
+        staffName: assignedStaff?.name,
+        serviceDurationMinutes: selectedServiceObj.durationMinutes || 90,
         amountPaid: hasProofOrRef ? amountToPay : 0,
         clientName: formData.name.trim(),
         clientEmail: formData.email.trim() || undefined,
@@ -355,7 +403,7 @@ const BookingForm: React.FC<BookingFormProps> = ({
         serviceTitle: selectedServiceObj.title,
         paymentMethod: formData.payment,
         paymentStatus: initialPaymentStatus,
-        totalAmount: servicePrice,
+        totalAmount: finalPrice,
         paidAmount: hasProofOrRef ? amountToPay : 0,
         currency: 'PYG',
         payerName: formData.payerName.trim() || formData.name.trim(),
@@ -365,7 +413,7 @@ const BookingForm: React.FC<BookingFormProps> = ({
         notes:
           formData.paymentMode === 'deposit'
             ? `Seña 50% (${formatCurrency(amountToPay)})`
-            : `Pago total (${formatCurrency(servicePrice)})`,
+            : `Pago total (${formatCurrency(finalPrice)})`,
         createdAt: Date.now()
       };
 
@@ -409,40 +457,119 @@ const BookingForm: React.FC<BookingFormProps> = ({
 
       <form onSubmit={handleSubmit} className="space-y-10">
         {/* PASO 1 · IDENTIFICACIÓN Y FICHA DE CLIENTA */}
-        <div className="bg-brand-50 p-5 sm:p-6 rounded-3xl border border-brand-200/70 flex flex-col md:flex-row gap-4 md:items-end justify-between">
-          <div className="flex-1 w-full space-y-1.5">
-            <label className="text-xs font-bold uppercase text-brand-400 tracking-wider ml-1">
-              WhatsApp de Contacto *
-            </label>
-            <div className="relative">
-              <Phone className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-brand-300" />
-              <input
-                type="tel"
-                required
-                className="w-full bg-white border border-brand-200 pl-11 pr-4 py-3.5 rounded-2xl outline-none focus:border-brand-900 font-bold transition-all min-h-[48px]"
-                value={formData.phone}
-                onChange={(e) => {
-                  setFormData({ ...formData, phone: e.target.value });
-                  setAppliedFichaId(null);
-                }}
-                placeholder="Ej: 0981 123 456"
-              />
+        <div className="bg-brand-50 p-5 sm:p-6 rounded-3xl border border-brand-200/70 space-y-4">
+          <div className="flex flex-col md:flex-row gap-4 md:items-end justify-between">
+            <div className="flex-1 w-full space-y-1.5">
+              <label className="text-xs font-bold uppercase text-brand-400 tracking-wider ml-1">
+                WhatsApp de Contacto * (ingresa tu número para ver tus puntos y ficha)
+              </label>
+              <div className="relative">
+                <Phone className="absolute left-4 top-1/2 -translate-y-1/2 h-4 w-4 text-brand-300" />
+                <input
+                  type="tel"
+                  required
+                  className="w-full bg-white border border-brand-200 pl-11 pr-4 py-3.5 rounded-2xl outline-none focus:border-brand-900 font-bold transition-all min-h-[48px]"
+                  value={formData.phone}
+                  onChange={(e) => {
+                    setFormData({ ...formData, phone: e.target.value });
+                    setAppliedFichaId(null);
+                  }}
+                  placeholder="Ej: 0981 123 456"
+                />
+              </div>
             </div>
+
+            {(matchedFicha || clientFavorite) && (
+              <button
+                type="button"
+                onClick={applyClientProfile}
+                className="w-full md:w-auto px-6 py-3.5 bg-gold-500 text-white rounded-2xl font-bold uppercase text-xs tracking-wider shadow-md flex items-center justify-center gap-2 hover:bg-gold-600 transition-all min-h-[48px]"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {appliedFichaId === matchedFicha?.id
+                  ? 'Ficha Cargada'
+                  : matchedFicha
+                  ? `Cargar Ficha de ${matchedFicha.fullName.split(' ')[0]}`
+                  : 'Cargar Perfil Diva'}
+              </button>
+            )}
           </div>
 
-          {(matchedFicha || clientFavorite) && (
-            <button
-              type="button"
-              onClick={applyClientProfile}
-              className="w-full md:w-auto px-6 py-3.5 bg-gold-500 text-white rounded-2xl font-bold uppercase text-xs tracking-wider shadow-md flex items-center justify-center gap-2 hover:bg-gold-600 transition-all min-h-[48px]"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              {appliedFichaId === matchedFicha?.id
-                ? 'Ficha Cargada'
-                : matchedFicha
-                ? `Cargar Ficha de ${matchedFicha.fullName.split(' ')[0]}`
-                : 'Cargar Perfil Diva'}
-            </button>
+          {matchedFicha && loyaltySummary && (
+            <div className="bg-white rounded-2xl border border-brand-200 p-4 sm:p-5 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-brand-900 text-gold-400 shrink-0">
+                    <Award className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <p className="text-xs font-bold text-brand-900">
+                      Tus Puntos Diva · {matchedFicha.fullName}
+                    </p>
+                    <p className="text-[11px] text-brand-400 flex items-center gap-1">
+                      <ShieldIcon className="w-3 h-3 text-gold-600" /> Vista de consulta · Solo el estudio edita o marca Canjeado
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-3 py-1 rounded-full bg-brand-900 text-white font-mono tabular-nums text-xs font-bold">
+                    {loyaltySummary.availablePoints} / {LOYALTY_FIRST_REDEMPTION_POINTS} pts
+                  </span>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                      loyaltySummary.firstRedemptionReady
+                        ? 'bg-green-100 text-green-800'
+                        : loyaltySummary.totalRedeemedCycles > 0 &&
+                          loyaltySummary.availablePoints === 0
+                        ? 'bg-gold-100 text-brand-900'
+                        : 'bg-brand-50 text-brand-800 border border-brand-200'
+                    }`}
+                  >
+                    {loyaltySummary.firstRedemptionReady
+                      ? 'Listo para 1er Canje'
+                      : loyaltySummary.totalRedeemedCycles > 0 &&
+                        loyaltySummary.availablePoints === 0
+                      ? 'CANJEADO · Cuenta Reiniciada'
+                      : `${loyaltySummary.totalRedeemedCycles} canje(s) realizados`}
+                  </span>
+                </div>
+              </div>
+
+              {loyaltySummary.serviceBreakdown.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1 border-t border-brand-100">
+                  {loyaltySummary.serviceBreakdown.map((svc) => (
+                    <div
+                      key={svc.serviceKey}
+                      className="px-3 py-2 rounded-xl bg-brand-50 border border-brand-100 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-brand-900 truncate">
+                          {svc.serviceTitle}
+                        </p>
+                        <p className="text-[10px] text-brand-400 font-mono tabular-nums">
+                          {svc.currentPoints}/{LOYALTY_FIRST_REDEMPTION_POINTS} pts · {svc.redeemedCycles} canje(s)
+                        </p>
+                      </div>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full whitespace-nowrap shrink-0 ${
+                          svc.status === 'CANJEADO'
+                            ? 'bg-green-100 text-green-800'
+                            : svc.status === 'LISTO_CANJE'
+                            ? 'bg-gold-500 text-brand-900'
+                            : 'bg-white text-brand-800 border border-brand-200'
+                        }`}
+                      >
+                        {svc.status === 'CANJEADO'
+                          ? 'CANJEADO'
+                          : svc.status === 'LISTO_CANJE'
+                          ? '1er Canje Listo'
+                          : 'Acumulando'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </div>
 
@@ -561,6 +688,26 @@ const BookingForm: React.FC<BookingFormProps> = ({
                 })}
               </div>
             </div>
+
+            {activeStaff.length > 0 && (
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold uppercase text-brand-400 tracking-wider ml-1 flex items-center gap-1.5">
+                  <UserCheck className="w-3.5 h-3.5 text-gold-600" /> Especialista Preferida (Opcional)
+                </label>
+                <select
+                  value={formData.staffId}
+                  onChange={(e) => setFormData({ ...formData, staffId: e.target.value })}
+                  className="w-full bg-brand-50 border border-brand-200 px-3.5 py-3 rounded-2xl outline-none focus:border-brand-900 text-sm font-semibold text-brand-900 min-h-[48px]"
+                >
+                  <option value="">Cualquier especialista disponible</option>
+                  {activeStaff.map((member) => (
+                    <option key={member.id} value={member.id}>
+                      {member.name} · {member.role}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <label className="text-xs font-bold uppercase text-brand-400 tracking-wider ml-1">
@@ -784,6 +931,17 @@ const BookingForm: React.FC<BookingFormProps> = ({
                   </button>
                 </div>
               </div>
+
+              {loyaltySummary && (
+                <div className="border-t border-brand-100 pt-3 flex items-center justify-between text-xs text-brand-800">
+                  <span className="flex items-center gap-1.5 text-brand-400">
+                    <Award className="w-3.5 h-3.5 text-gold-600" /> Puntos acumulados
+                  </span>
+                  <span className="font-mono tabular-nums font-bold text-brand-900">
+                    {loyaltySummary.availablePoints} / {LOYALTY_FIRST_REDEMPTION_POINTS} pts
+                  </span>
+                </div>
+              )}
 
               <div className="border-t border-brand-100 pt-4 space-y-2 text-sm">
                 <div className="flex justify-between text-brand-400">

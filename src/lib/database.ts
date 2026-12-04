@@ -4,27 +4,45 @@ import {
   AppointmentStatus,
   AppSettings,
   CatalogItem,
+  ClientNotification,
   ClientProfile,
   DatabaseStatus,
   Expense,
+  InventoryItem,
+  LoyaltyServiceCycle,
+  LoyaltyVoucher,
   PaymentMethod,
   PaymentRecord,
   PaymentStatus,
-  Review
+  PushSubscriptionRecord,
+  Review,
+  StaffMember
 } from '../../types';
 import {
   BANKING_DETAILS,
   BUSINESS_PHONE,
   CATALOG as DEFAULT_CATALOG,
   CATALOG_KEY,
+  CLIENT_NOTIFICATIONS_KEY,
   CLIENTS_KEY,
+  DEFAULT_INVENTORY,
+  DEFAULT_STAFF,
   EXPENSES_KEY,
+  INVENTORY_KEY,
   PAYMENTS_KEY,
+  PUSH_SUBSCRIPTIONS_KEY,
   REVIEWS_KEY,
   SETTINGS_KEY,
+  STAFF_KEY,
   STORAGE_KEY
 } from '../../constants';
 import { compressImage } from '../../utils';
+import { computeClientLoyaltySummary } from './loyalty';
+import {
+  mapRowToClientNotification,
+  mapRowToPushSubscription,
+  phonesMatch
+} from './supabaseMessaging';
 
 const TABLES_TO_CHECK = [
   'services',
@@ -98,7 +116,15 @@ const mapRowToAppointment = (row: any): Appointment => ({
   amountPaid: Number(row.amount_paid || 0),
   paymentProof: row.payment_proof || undefined,
   nailShape: row.nail_shape || undefined,
-  notes: row.notes || undefined
+  notes: row.notes || undefined,
+  discountApplied: Number(row.discount_applied || 0) || undefined,
+  pointsRedeemed: Number(row.points_redeemed || 0) || undefined,
+  loyaltyVoucherCode: row.loyalty_voucher_code || undefined,
+  staffId: row.staff_id || undefined,
+  staffName: row.staff_name || undefined,
+  serviceDurationMinutes: row.service_duration_minutes
+    ? Number(row.service_duration_minutes)
+    : undefined
 });
 
 const mapAppointmentToRow = (apt: Appointment) => ({
@@ -121,12 +147,50 @@ const mapAppointmentToRow = (apt: Appointment) => ({
   payer_name: apt.payerName || null,
   payment_proof: apt.paymentProof || null,
   nail_shape: apt.nailShape || null,
-  notes: apt.notes || null
+  notes: apt.notes || null,
+  discount_applied: apt.discountApplied || 0,
+  points_redeemed: apt.pointsRedeemed || 0,
+  loyalty_voucher_code: apt.loyaltyVoucherCode || null,
+  staff_id: apt.staffId || null,
+  staff_name: apt.staffName || null,
+  service_duration_minutes: apt.serviceDurationMinutes || null
 });
 
 export const normalizePhoneId = (phone: string): string => {
   const digits = (phone || '').replace(/\D/g, '');
   return digits ? `CLI-${digits}` : `CLI-${Date.now()}`;
+};
+
+const parseVouchers = (raw: unknown): LoyaltyVoucher[] => {
+  if (Array.isArray(raw)) return raw as LoyaltyVoucher[];
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+};
+
+const parseServiceCycles = (
+  raw: unknown
+): Record<string, LoyaltyServiceCycle> => {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, LoyaltyServiceCycle>;
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, LoyaltyServiceCycle>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
 };
 
 const mapRowToClient = (row: any): ClientProfile => ({
@@ -142,6 +206,10 @@ const mapRowToClient = (row: any): ClientProfile => ({
   allergiesNotes: row.allergies_notes || undefined,
   totalVisits: Number(row.total_visits || 0),
   totalSpent: Number(row.total_spent || 0),
+  loyaltyPoints: Number(row.loyalty_points || 0),
+  loyaltyPointsRedeemed: Number(row.loyalty_points_redeemed || 0),
+  loyaltyVouchers: parseVouchers(row.loyalty_vouchers),
+  loyaltyServiceCycles: parseServiceCycles(row.loyalty_service_cycles),
   lastVisit: row.last_visit || undefined,
   createdAt: row.created_at ? new Date(row.created_at).getTime() : Date.now(),
   updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : Date.now()
@@ -160,6 +228,10 @@ const mapClientToRow = (c: ClientProfile) => ({
   allergies_notes: c.allergiesNotes || null,
   total_visits: c.totalVisits || 0,
   total_spent: c.totalSpent || 0,
+  loyalty_points: c.loyaltyPoints ?? 0,
+  loyalty_points_redeemed: c.loyaltyPointsRedeemed ?? 0,
+  loyalty_vouchers: c.loyaltyVouchers || [],
+  loyalty_service_cycles: c.loyaltyServiceCycles || {},
   last_visit: c.lastVisit || null,
   updated_at: new Date().toISOString()
 });
@@ -244,6 +316,50 @@ const mapServiceToRow = (item: CatalogItem) => ({
   updated_at: new Date().toISOString()
 });
 
+const mapRowToInventory = (row: any): InventoryItem => ({
+  id: row.id,
+  name: row.name || 'Insumo',
+  category: row.category || 'Geles y Acrílicos',
+  serviceType: row.service_type || undefined,
+  currentStock: Number(row.current_stock ?? 0),
+  minStock: Number(row.min_stock ?? 3),
+  unit: row.unit || 'unidades',
+  supplier: row.supplier || undefined,
+  notes: row.notes || undefined,
+  updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : Date.now()
+});
+
+const mapInventoryToRow = (item: InventoryItem) => ({
+  id: item.id,
+  name: item.name,
+  category: item.category || 'Geles y Acrílicos',
+  service_type: item.serviceType || null,
+  current_stock: Number(item.currentStock ?? 0),
+  min_stock: Number(item.minStock ?? 3),
+  unit: item.unit || 'unidades',
+  supplier: item.supplier || null,
+  notes: item.notes || null,
+  updated_at: new Date().toISOString()
+});
+
+const mapRowToStaffMember = (row: any): StaffMember => ({
+  id: row.id,
+  name: row.name || 'Especialista',
+  role: row.role || 'Técnica de Uñas',
+  specialty: row.specialty || undefined,
+  active: row.active !== false,
+  createdAt: row.created_at ? new Date(row.created_at).getTime() : Date.now()
+});
+
+const mapStaffMemberToRow = (member: StaffMember) => ({
+  id: member.id,
+  name: member.name,
+  role: member.role || 'Técnica de Uñas',
+  specialty: member.specialty || null,
+  active: member.active !== false,
+  updated_at: new Date().toISOString()
+});
+
 export const checkDatabaseHealth = async (): Promise<DatabaseStatus> => {
   const missingTables: string[] = [];
   const missingUpdates: string[] = [];
@@ -273,16 +389,55 @@ export const checkDatabaseHealth = async (): Promise<DatabaseStatus> => {
   }
 
   if (connected && missingTables.length === 0) {
-    const [aptColsRes, payColsRes] = await Promise.all([
-      supabase.from('appointments').select('id, client_id, nail_shape').limit(1),
-      supabase.from('payments').select('id, client_id').limit(1)
+    const [
+      aptColsRes,
+      payColsRes,
+      invCheckRes,
+      clientLoyaltyRes,
+      pushSubRes,
+      notifRes,
+      staffTableRes,
+      aptStaffColsRes
+    ] = await Promise.all([
+      supabase
+        .from('appointments')
+        .select('id, client_id, nail_shape, discount_applied')
+        .limit(1),
+      supabase.from('payments').select('id, client_id').limit(1),
+      supabase.from('inventory').select('id').limit(1),
+      supabase.from('clients').select('id, loyalty_points, loyalty_service_cycles').limit(1),
+      supabase.from('push_subscriptions').select('id').limit(1),
+      supabase.from('client_notifications').select('id').limit(1),
+      supabase.from('staff_members').select('id').limit(1),
+      supabase
+        .from('appointments')
+        .select('id, staff_id, staff_name, service_duration_minutes')
+        .limit(1)
     ]);
 
     if (aptColsRes.error && isMissingColumnError(aptColsRes.error)) {
-      missingUpdates.push('citas (client_id, nail_shape e índice único)');
+      missingUpdates.push('citas (client_id, nail_shape, descuentos de fidelidad)');
+    }
+    if (aptStaffColsRes.error && isMissingColumnError(aptStaffColsRes.error)) {
+      missingUpdates.push('citas (staff_id, staff_name y duración real del servicio)');
     }
     if (payColsRes.error && isMissingColumnError(payColsRes.error)) {
       missingUpdates.push('pagos (client_id)');
+    }
+    if (invCheckRes.error && isMissingTableError(invCheckRes.error)) {
+      missingUpdates.push('inventario (tabla inventory para stock e insumos)');
+    }
+    if (clientLoyaltyRes.error && isMissingColumnError(clientLoyaltyRes.error)) {
+      missingUpdates.push('fidelidad (loyalty_points, loyalty_vouchers y loyalty_service_cycles en clients)');
+    }
+    if (
+      (pushSubRes.error && isMissingTableError(pushSubRes.error)) ||
+      (notifRes.error && isMissingTableError(notifRes.error))
+    ) {
+      missingUpdates.push('notificaciones push (tablas push_subscriptions y client_notifications)');
+    }
+    if (staffTableRes.error && isMissingTableError(staffTableRes.error)) {
+      missingUpdates.push('personal (tabla staff_members para rendimiento de técnicos)');
     }
   }
 
@@ -305,6 +460,20 @@ export const seedDefaultServicesInDb = async (): Promise<Record<string, CatalogI
   return { ...DEFAULT_CATALOG };
 };
 
+export const seedDefaultInventoryInDb = async (): Promise<InventoryItem[]> => {
+  const rows = DEFAULT_INVENTORY.map(mapInventoryToRow);
+  await supabase.from('inventory').upsert(rows, { onConflict: 'id' });
+  writeLocal(INVENTORY_KEY, DEFAULT_INVENTORY);
+  return [...DEFAULT_INVENTORY];
+};
+
+export const seedDefaultStaffInDb = async (): Promise<StaffMember[]> => {
+  const rows = DEFAULT_STAFF.map(mapStaffMemberToRow);
+  await supabase.from('staff_members').upsert(rows, { onConflict: 'id' });
+  writeLocal(STAFF_KEY, DEFAULT_STAFF);
+  return [...DEFAULT_STAFF];
+};
+
 export const loadAllFromDatabase = async (): Promise<{
   status: DatabaseStatus;
   catalog: Record<string, CatalogItem>;
@@ -313,6 +482,10 @@ export const loadAllFromDatabase = async (): Promise<{
   payments: PaymentRecord[];
   expenses: Expense[];
   reviews: Review[];
+  inventory: InventoryItem[];
+  staffMembers: StaffMember[];
+  pushSubscriptions: PushSubscriptionRecord[];
+  clientNotifications: ClientNotification[];
   settings: AppSettings;
 }> => {
   const status = await checkDatabaseHealth();
@@ -324,6 +497,14 @@ export const loadAllFromDatabase = async (): Promise<{
     bankUenoAlias: BANKING_DETAILS.UENO.alias
   };
 
+  const localInventoryFallback = readLocal<InventoryItem[]>(INVENTORY_KEY, DEFAULT_INVENTORY);
+  const localStaffFallback = readLocal<StaffMember[]>(STAFF_KEY, DEFAULT_STAFF);
+  const localPushSubsFallback = readLocal<PushSubscriptionRecord[]>(PUSH_SUBSCRIPTIONS_KEY, []);
+  const localNotificationsFallback = readLocal<ClientNotification[]>(
+    CLIENT_NOTIFICATIONS_KEY,
+    []
+  );
+
   if (!status.schemaReady) {
     return {
       status,
@@ -333,18 +514,42 @@ export const loadAllFromDatabase = async (): Promise<{
       payments: readLocal<PaymentRecord[]>(PAYMENTS_KEY, []),
       expenses: readLocal<Expense[]>(EXPENSES_KEY, []),
       reviews: readLocal<Review[]>(REVIEWS_KEY, []),
+      inventory: localInventoryFallback,
+      staffMembers: localStaffFallback,
+      pushSubscriptions: localPushSubsFallback,
+      clientNotifications: localNotificationsFallback,
       settings: readLocal<AppSettings>(SETTINGS_KEY, defaultSettings)
     };
   }
 
-  const [servicesRes, clientsRes, aptsRes, paysRes, expsRes, revsRes, settingsRes] = await Promise.all([
+  const [
+    servicesRes,
+    clientsRes,
+    aptsRes,
+    paysRes,
+    expsRes,
+    revsRes,
+    settingsRes,
+    invRes,
+    pushSubsRes,
+    notifsRes,
+    staffRes
+  ] = await Promise.all([
     supabase.from('services').select('*').order('sort_order', { ascending: true }),
     supabase.from('clients').select('*').order('updated_at', { ascending: false }),
     supabase.from('appointments').select('*').order('created_at', { ascending: false }),
     supabase.from('payments').select('*').order('created_at', { ascending: false }),
     supabase.from('expenses').select('*').order('date', { ascending: false }),
     supabase.from('reviews').select('*').order('date', { ascending: false }),
-    supabase.from('app_settings').select('*').eq('id', 'default').maybeSingle()
+    supabase.from('app_settings').select('*').eq('id', 'default').maybeSingle(),
+    supabase.from('inventory').select('*').order('name', { ascending: true }),
+    supabase.from('push_subscriptions').select('*').order('last_seen_at', { ascending: false }),
+    supabase
+      .from('client_notifications')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(120),
+    supabase.from('staff_members').select('*').order('name', { ascending: true })
   ]);
 
   let catalog: Record<string, CatalogItem> = {};
@@ -357,7 +562,36 @@ export const loadAllFromDatabase = async (): Promise<{
     catalog = await seedDefaultServicesInDb();
   }
 
-  const clients = (clientsRes.data || []).map(mapRowToClient);
+  let inventory: InventoryItem[] = localInventoryFallback;
+  if (!invRes.error) {
+    if (invRes.data && invRes.data.length > 0) {
+      inventory = invRes.data.map(mapRowToInventory);
+    } else {
+      inventory = await seedDefaultInventoryInDb();
+    }
+  }
+
+  const localClients = readLocal<ClientProfile[]>(CLIENTS_KEY, []);
+  const clients = (clientsRes.data || []).map((row: any) => {
+    const mapped = mapRowToClient(row);
+    const localMatch = localClients.find((lc) => lc.id === mapped.id);
+    if (
+      localMatch &&
+      (!mapped.loyaltyVouchers || mapped.loyaltyVouchers.length === 0) &&
+      localMatch.loyaltyVouchers &&
+      localMatch.loyaltyVouchers.length > 0
+    ) {
+      return {
+        ...mapped,
+        loyaltyPoints: localMatch.loyaltyPoints ?? mapped.loyaltyPoints,
+        loyaltyPointsRedeemed:
+          localMatch.loyaltyPointsRedeemed ?? mapped.loyaltyPointsRedeemed,
+        loyaltyVouchers: localMatch.loyaltyVouchers
+      };
+    }
+    return mapped;
+  });
+
   const appointments = (aptsRes.data || []).map(mapRowToAppointment);
   const payments = (paysRes.data || []).map(mapRowToPayment);
   const expenses: Expense[] = (expsRes.data || []).map((e: any) => ({
@@ -377,6 +611,23 @@ export const loadAllFromDatabase = async (): Promise<{
     date: r.date
   }));
 
+  const pushSubscriptions = !pushSubsRes.error
+    ? (pushSubsRes.data || []).map(mapRowToPushSubscription)
+    : localPushSubsFallback;
+
+  const clientNotifications = !notifsRes.error
+    ? (notifsRes.data || []).map(mapRowToClientNotification)
+    : localNotificationsFallback;
+
+  let staffMembers: StaffMember[] = localStaffFallback;
+  if (!staffRes.error) {
+    if (staffRes.data && staffRes.data.length > 0) {
+      staffMembers = staffRes.data.map(mapRowToStaffMember);
+    } else {
+      staffMembers = await seedDefaultStaffInDb();
+    }
+  }
+
   const sRow = settingsRes.data;
   const settings: AppSettings = sRow
     ? {
@@ -395,9 +646,26 @@ export const loadAllFromDatabase = async (): Promise<{
   writeLocal(PAYMENTS_KEY, payments);
   writeLocal(EXPENSES_KEY, expenses);
   writeLocal(REVIEWS_KEY, reviews);
+  writeLocal(INVENTORY_KEY, inventory);
+  writeLocal(STAFF_KEY, staffMembers);
+  writeLocal(PUSH_SUBSCRIPTIONS_KEY, pushSubscriptions);
+  writeLocal(CLIENT_NOTIFICATIONS_KEY, clientNotifications);
   writeLocal(SETTINGS_KEY, settings);
 
-  return { status, catalog, clients, appointments, payments, expenses, reviews, settings };
+  return {
+    status,
+    catalog,
+    clients,
+    appointments,
+    payments,
+    expenses,
+    reviews,
+    inventory,
+    staffMembers,
+    pushSubscriptions,
+    clientNotifications,
+    settings
+  };
 };
 
 export const upsertClientInDb = async (client: ClientProfile) => {
@@ -408,9 +676,25 @@ export const upsertClientInDb = async (client: ClientProfile) => {
     : [client, ...prev];
   writeLocal(CLIENTS_KEY, next);
 
-  const { error } = await supabase
+  const clientRow = mapClientToRow(client);
+  let { error } = await supabase
     .from('clients')
-    .upsert(mapClientToRow(client), { onConflict: 'id' });
+    .upsert(clientRow, { onConflict: 'id' });
+
+  if (error && isMissingColumnError(error)) {
+    const {
+      loyalty_points: _lp,
+      loyalty_points_redeemed: _lpr,
+      loyalty_vouchers: _lv,
+      loyalty_service_cycles: _lsc,
+      ...legacyClientRow
+    } = clientRow;
+    const retry = await supabase
+      .from('clients')
+      .upsert(legacyClientRow, { onConflict: 'id' });
+    error = retry.error;
+  }
+
   return { error };
 };
 
@@ -488,6 +772,15 @@ export const createOrderWithPaymentInDb = async (
 
   const baseClient = existingRemote ? mapRowToClient(existingRemote) : existingLocal;
 
+  const existingVouchers = baseClient?.loyaltyVouchers || [];
+  const updatedVouchers = appointment.loyaltyVoucherCode
+    ? existingVouchers.map((v) =>
+        v.code === appointment.loyaltyVoucherCode
+          ? { ...v, used: true, usedAt: Date.now(), appointmentId: appointment.id }
+          : v
+      )
+    : existingVouchers;
+
   const clientFicha: ClientProfile = {
     id: clientId,
     authUserId: appointment.user_id || baseClient?.authUserId,
@@ -502,13 +795,17 @@ export const createOrderWithPaymentInDb = async (
     allergiesNotes: baseClient?.allergiesNotes,
     totalVisits: (baseClient?.totalVisits || 0) + 1,
     totalSpent: (baseClient?.totalSpent || 0) + (appointment.amount || 0),
+    loyaltyPoints: baseClient?.loyaltyPoints ?? 0,
+    loyaltyPointsRedeemed: baseClient?.loyaltyPointsRedeemed ?? 0,
+    loyaltyVouchers: updatedVouchers,
+    loyaltyServiceCycles: baseClient?.loyaltyServiceCycles || {},
     lastVisit: appointment.date,
     createdAt: baseClient?.createdAt || Date.now(),
     updatedAt: Date.now()
   };
 
   // Upsert client ficha first so appointments.client_id foreign key always succeeds
-  await supabase.from('clients').upsert(mapClientToRow(clientFicha), { onConflict: 'id' });
+  await upsertClientInDb(clientFicha);
 
   const linkedAppointment: Appointment = { ...appointment, clientId };
   const linkedPayment: PaymentRecord = { ...payment, clientId };
@@ -517,9 +814,19 @@ export const createOrderWithPaymentInDb = async (
   const aptRow = mapAppointmentToRow(linkedAppointment);
   let { error: aptErr } = await supabase.from('appointments').insert(aptRow);
 
-  // Compatibilidad automática si el usuario aún no ejecutó el ALTER TABLE para client_id / nail_shape
+  // Compatibilidad automática si el usuario aún no ejecutó el ALTER TABLE para columnas nuevas
   if (aptErr && isMissingColumnError(aptErr)) {
-    const { client_id: _c, nail_shape: _n, ...legacyAptRow } = aptRow;
+    const {
+      client_id: _c,
+      nail_shape: _n,
+      discount_applied: _d,
+      points_redeemed: _pr,
+      loyalty_voucher_code: _lvc,
+      staff_id: _sid,
+      staff_name: _sn,
+      service_duration_minutes: _sdm,
+      ...legacyAptRow
+    } = aptRow;
     const retryRes = await supabase.from('appointments').insert(legacyAptRow);
     aptErr = retryRes.error;
   }
@@ -585,6 +892,21 @@ export const subscribeToBookingUpdates = (onChange: () => void): (() => void) =>
       { event: '*', schema: 'public', table: 'payments' },
       () => onChange()
     )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'inventory' },
+      () => onChange()
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'clients' },
+      () => onChange()
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'staff_members' },
+      () => onChange()
+    )
     .subscribe();
 
   return () => {
@@ -594,12 +916,55 @@ export const subscribeToBookingUpdates = (onChange: () => void): (() => void) =>
 
 export const updateAppointmentStatusInDb = async (id: string, status: AppointmentStatus) => {
   const prev = readLocal<Appointment[]>(STORAGE_KEY, []);
-  writeLocal(
-    STORAGE_KEY,
-    prev.map(a => (a.id === id ? { ...a, status } : a))
-  );
+  const updatedApts = prev.map((a) => (a.id === id ? { ...a, status } : a));
+  writeLocal(STORAGE_KEY, updatedApts);
   const { error } = await supabase.from('appointments').update({ status }).eq('id', id);
+
+  // Recalcular automáticamente puntos de fidelidad de la clienta al completar o modificar turno
+  const targetApt = updatedApts.find((a) => a.id === id);
+  if (targetApt) {
+    const clientId = targetApt.clientId || normalizePhoneId(targetApt.phone);
+    const localClients = readLocal<ClientProfile[]>(CLIENTS_KEY, []);
+    const matchedClient = localClients.find(
+      (c) => c.id === clientId || phonesMatch(c.phone, targetApt.phone)
+    );
+    if (matchedClient) {
+      const clientApts = updatedApts.filter((a) => phonesMatch(a.phone, matchedClient.phone));
+      const loyalty = computeClientLoyaltySummary(matchedClient, clientApts);
+      const updatedClient: ClientProfile = {
+        ...matchedClient,
+        loyaltyPoints: loyalty.availablePoints,
+        loyaltyPointsRedeemed: loyalty.redeemedPoints,
+        updatedAt: Date.now()
+      };
+      await upsertClientInDb(updatedClient);
+    }
+  }
+
   return { error };
+};
+
+export const markNotificationReadInDb = async (id: string) => {
+  const prev = readLocal<ClientNotification[]>(CLIENT_NOTIFICATIONS_KEY, []);
+  writeLocal(
+    CLIENT_NOTIFICATIONS_KEY,
+    prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+  );
+  await supabase.from('client_notifications').update({ read: true }).eq('id', id);
+};
+
+export const markAllClientNotificationsReadInDb = async (clientPhone: string) => {
+  const prev = readLocal<ClientNotification[]>(CLIENT_NOTIFICATIONS_KEY, []);
+  writeLocal(
+    CLIENT_NOTIFICATIONS_KEY,
+    prev.map((n) => (phonesMatch(n.clientPhone, clientPhone) ? { ...n, read: true } : n))
+  );
+  const targetIds = prev
+    .filter((n) => !n.read && phonesMatch(n.clientPhone, clientPhone))
+    .map((n) => n.id);
+  if (targetIds.length > 0) {
+    await supabase.from('client_notifications').update({ read: true }).in('id', targetIds);
+  }
 };
 
 export const updateAppointmentAmountInDb = async (id: string, amount: number) => {
@@ -823,4 +1188,230 @@ export const saveSettingsInDb = async (settings: AppSettings) => {
     { onConflict: 'id' }
   );
   return { error };
+};
+
+export const upsertInventoryItemInDb = async (item: InventoryItem) => {
+  const prev = readLocal<InventoryItem[]>(INVENTORY_KEY, DEFAULT_INVENTORY);
+  const exists = prev.some((i) => i.id === item.id);
+  const next = exists
+    ? prev.map((i) => (i.id === item.id ? item : i))
+    : [item, ...prev];
+  writeLocal(INVENTORY_KEY, next);
+  const { error } = await supabase
+    .from('inventory')
+    .upsert(mapInventoryToRow(item), { onConflict: 'id' });
+  return { error };
+};
+
+export const deleteInventoryItemInDb = async (id: string) => {
+  const prev = readLocal<InventoryItem[]>(INVENTORY_KEY, DEFAULT_INVENTORY);
+  writeLocal(
+    INVENTORY_KEY,
+    prev.filter((i) => i.id !== id)
+  );
+  const { error } = await supabase.from('inventory').delete().eq('id', id);
+  return { error };
+};
+
+export const upsertStaffMemberInDb = async (member: StaffMember) => {
+  const prev = readLocal<StaffMember[]>(STAFF_KEY, DEFAULT_STAFF);
+  const exists = prev.some((m) => m.id === member.id);
+  const next = exists
+    ? prev.map((m) => (m.id === member.id ? member : m))
+    : [...prev, member];
+  writeLocal(STAFF_KEY, next);
+  const { error } = await supabase
+    .from('staff_members')
+    .upsert(mapStaffMemberToRow(member), { onConflict: 'id' });
+  return { error };
+};
+
+export const deleteStaffMemberInDb = async (id: string) => {
+  const prev = readLocal<StaffMember[]>(STAFF_KEY, DEFAULT_STAFF);
+  writeLocal(
+    STAFF_KEY,
+    prev.filter((m) => m.id !== id)
+  );
+  const { error } = await supabase.from('staff_members').delete().eq('id', id);
+  return { error };
+};
+
+export const updateAppointmentStaffInDb = async (
+  id: string,
+  staffId?: string,
+  staffName?: string,
+  serviceDurationMinutes?: number
+) => {
+  const prev = readLocal<Appointment[]>(STORAGE_KEY, []);
+  writeLocal(
+    STORAGE_KEY,
+    prev.map((a) =>
+      a.id === id
+        ? {
+            ...a,
+            staffId: staffId || undefined,
+            staffName: staffName || undefined,
+            serviceDurationMinutes:
+              serviceDurationMinutes !== undefined
+                ? serviceDurationMinutes
+                : a.serviceDurationMinutes
+          }
+        : a
+    )
+  );
+
+  const patch: Record<string, any> = {};
+  if (staffId !== undefined) patch.staff_id = staffId || null;
+  if (staffName !== undefined) patch.staff_name = staffName || null;
+  if (serviceDurationMinutes !== undefined) {
+    patch.service_duration_minutes = serviceDurationMinutes || null;
+  }
+
+  const { error } = await supabase.from('appointments').update(patch).eq('id', id);
+  return { error };
+};
+
+export const deletePaymentInDb = async (paymentId: string) => {
+  const prevPays = readLocal<PaymentRecord[]>(PAYMENTS_KEY, []);
+  writeLocal(
+    PAYMENTS_KEY,
+    prevPays.filter((p) => p.id !== paymentId)
+  );
+  const { error } = await supabase.from('payments').delete().eq('id', paymentId);
+  return { error };
+};
+
+export const deleteClientHistoryInDb = async (
+  clientId: string,
+  clientPhone: string
+): Promise<{ error?: string }> => {
+  const prevApts = readLocal<Appointment[]>(STORAGE_KEY, []);
+  const matchingAptIds = prevApts
+    .filter((a) => a.clientId === clientId || phonesMatch(a.phone, clientPhone))
+    .map((a) => a.id);
+
+  writeLocal(
+    STORAGE_KEY,
+    prevApts.filter((a) => a.clientId !== clientId && !phonesMatch(a.phone, clientPhone))
+  );
+
+  const prevPays = readLocal<PaymentRecord[]>(PAYMENTS_KEY, []);
+  writeLocal(
+    PAYMENTS_KEY,
+    prevPays.filter(
+      (p) =>
+        p.clientId !== clientId &&
+        !phonesMatch(p.clientPhone, clientPhone) &&
+        !matchingAptIds.includes(p.appointmentId)
+    )
+  );
+
+  const prevNotifs = readLocal<ClientNotification[]>(CLIENT_NOTIFICATIONS_KEY, []);
+  writeLocal(
+    CLIENT_NOTIFICATIONS_KEY,
+    prevNotifs.filter(
+      (n) => n.clientId !== clientId && !phonesMatch(n.clientPhone, clientPhone)
+    )
+  );
+
+  const prevClients = readLocal<ClientProfile[]>(CLIENTS_KEY, []);
+  const targetClient = prevClients.find(
+    (c) => c.id === clientId || phonesMatch(c.phone, clientPhone)
+  );
+
+  let lastErr: string | undefined;
+
+  if (matchingAptIds.length > 0) {
+    await supabase.from('payments').delete().in('appointment_id', matchingAptIds);
+    const { error: aptErr } = await supabase
+      .from('appointments')
+      .delete()
+      .in('id', matchingAptIds);
+    if (aptErr) lastErr = aptErr.message;
+  }
+
+  if (clientId) {
+    await supabase.from('payments').delete().eq('client_id', clientId);
+    const { error: aptByClientErr } = await supabase
+      .from('appointments')
+      .delete()
+      .eq('client_id', clientId);
+    if (aptByClientErr && !lastErr) lastErr = aptByClientErr.message;
+    await supabase.from('client_notifications').delete().eq('client_id', clientId);
+  }
+
+  if (clientPhone.trim()) {
+    await supabase.from('appointments').delete().eq('phone', clientPhone.trim());
+    await supabase.from('payments').delete().eq('client_phone', clientPhone.trim());
+    await supabase
+      .from('client_notifications')
+      .delete()
+      .eq('client_phone', clientPhone.trim());
+  }
+
+  if (targetClient) {
+    const resetClient: ClientProfile = {
+      ...targetClient,
+      totalVisits: 0,
+      totalSpent: 0,
+      loyaltyPoints: 0,
+      loyaltyPointsRedeemed: 0,
+      loyaltyVouchers: [],
+      loyaltyServiceCycles: {},
+      lastVisit: undefined,
+      updatedAt: Date.now()
+    };
+    const { error: cliErr } = await upsertClientInDb(resetClient);
+    if (cliErr && !lastErr) lastErr = cliErr.message;
+  }
+
+  return { error: lastErr };
+};
+
+export const deleteClientProfileInDb = async (
+  clientId: string,
+  clientPhone: string
+): Promise<{ error?: string }> => {
+  await deleteClientHistoryInDb(clientId, clientPhone);
+  const prevClients = readLocal<ClientProfile[]>(CLIENTS_KEY, []);
+  writeLocal(
+    CLIENTS_KEY,
+    prevClients.filter((c) => c.id !== clientId && !phonesMatch(c.phone, clientPhone))
+  );
+  const { error } = await supabase.from('clients').delete().eq('id', clientId);
+  return { error: error?.message };
+};
+
+export const deleteStaffHistoryInDb = async (
+  staffId: string,
+  staffName?: string
+): Promise<{ deletedIds: string[]; error?: string }> => {
+  const prevApts = readLocal<Appointment[]>(STORAGE_KEY, []);
+  const matchingIds = prevApts
+    .filter(
+      (a) =>
+        a.staffId === staffId ||
+        (staffName && a.staffName && a.staffName.toLowerCase() === staffName.toLowerCase())
+    )
+    .map((a) => a.id);
+
+  if (matchingIds.length === 0) {
+    return { deletedIds: [] };
+  }
+
+  writeLocal(
+    STORAGE_KEY,
+    prevApts.filter((a) => !matchingIds.includes(a.id))
+  );
+
+  const prevPays = readLocal<PaymentRecord[]>(PAYMENTS_KEY, []);
+  writeLocal(
+    PAYMENTS_KEY,
+    prevPays.filter((p) => !matchingIds.includes(p.appointmentId))
+  );
+
+  await supabase.from('payments').delete().in('appointment_id', matchingIds);
+  const { error } = await supabase.from('appointments').delete().in('id', matchingIds);
+
+  return { deletedIds: matchingIds, error: error?.message };
 };

@@ -20,13 +20,20 @@ import {
   FavoriteBooking,
   PaymentRecord,
   DatabaseStatus,
-  ClientProfile
+  ClientProfile,
+  InventoryItem,
+  PushSubscriptionRecord,
+  ClientNotification,
+  StaffMember
 } from './types';
 import {
   CATALOG as DEFAULT_CATALOG,
   BANKING_DETAILS,
   BUSINESS_PHONE,
-  FAVORITES_KEY
+  FAVORITES_KEY,
+  DEFAULT_INVENTORY,
+  DEFAULT_STAFF,
+  PUSH_SUBSCRIPTIONS_KEY
 } from './constants';
 import {
   ShieldCheck,
@@ -56,8 +63,35 @@ import {
   addExpenseInDb,
   deleteExpenseInDb,
   addReviewInDb,
-  saveSettingsInDb
+  saveSettingsInDb,
+  upsertInventoryItemInDb,
+  deleteInventoryItemInDb,
+  seedDefaultInventoryInDb,
+  markNotificationReadInDb,
+  markAllClientNotificationsReadInDb,
+  upsertStaffMemberInDb,
+  deleteStaffMemberInDb,
+  updateAppointmentStaffInDb,
+  deletePaymentInDb,
+  deleteClientHistoryInDb,
+  deleteClientProfileInDb,
+  deleteStaffHistoryInDb
 } from './src/lib/database';
+import { computeClientLoyaltySummary } from './src/lib/loyalty';
+import {
+  subscribeToSupabaseMessaging,
+  sendSupabasePushMessage,
+  subscribeClientToSupabasePush,
+  unsubscribeClientFromSupabasePush,
+  showSystemPushNotification,
+  buildStatusNotificationContent,
+  buildUpcomingReminderContent,
+  collectDueUpcomingReminders,
+  markUpcomingReminderSent,
+  phonesMatch
+} from './src/lib/supabaseMessaging';
+
+const LAST_FICHA_PHONE_KEY = 'nails_by_diva_last_ficha_phone';
 
 const App: React.FC = () => {
   const [adminToken, setAdminToken] = useState<string | null>(null);
@@ -70,7 +104,11 @@ const App: React.FC = () => {
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [inventory, setInventory] = useState<InventoryItem[]>(DEFAULT_INVENTORY);
+  const [staffMembers, setStaffMembers] = useState<StaffMember[]>(DEFAULT_STAFF);
   const [reviews, setReviews] = useState<Review[]>([]);
+  const [pushSubscriptions, setPushSubscriptions] = useState<PushSubscriptionRecord[]>([]);
+  const [clientNotifications, setClientNotifications] = useState<ClientNotification[]>([]);
   const [settings, setSettings] = useState<AppSettings>({
     slotInterval: 90,
     businessPhone: BUSINESS_PHONE,
@@ -91,6 +129,7 @@ const App: React.FC = () => {
   const [preSelectedService, setPreSelectedService] = useState<string | undefined>(
     undefined
   );
+  const [preSelectedPhone, setPreSelectedPhone] = useState<string | undefined>(undefined);
   const [dbStatus, setDbStatus] = useState<DatabaseStatus>({
     connected: true,
     schemaReady: false,
@@ -118,8 +157,12 @@ const App: React.FC = () => {
     setAppointments(result.appointments);
     setPayments(result.payments);
     setExpenses(result.expenses);
+    setInventory(result.inventory);
+    setStaffMembers(result.staffMembers);
     setReviews(result.reviews);
     setSettings(result.settings);
+    setPushSubscriptions(result.pushSubscriptions);
+    setClientNotifications(result.clientNotifications);
   }, []);
 
   useEffect(() => {
@@ -129,10 +172,74 @@ const App: React.FC = () => {
       fetchAllData();
     });
 
+    const unsubscribeMessaging = subscribeToSupabaseMessaging((notif) => {
+      setClientNotifications((prev) =>
+        prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev].slice(0, 120)
+      );
+
+      let matchesDevice = false;
+      try {
+        const lastPhone = localStorage.getItem(LAST_FICHA_PHONE_KEY) || '';
+        if (lastPhone && phonesMatch(lastPhone, notif.clientPhone)) {
+          matchesDevice = true;
+        }
+        const savedSubs = JSON.parse(
+          localStorage.getItem(PUSH_SUBSCRIPTIONS_KEY) || '[]'
+        ) as PushSubscriptionRecord[];
+        if (
+          savedSubs.some(
+            (s) => s.active && phonesMatch(s.clientPhone, notif.clientPhone)
+          )
+        ) {
+          matchesDevice = true;
+        }
+      } catch {
+        // Ignore storage read errors
+      }
+
+      if (matchesDevice) {
+        showSystemPushNotification({
+          title: notif.title,
+          body: notif.body,
+          tag: notif.id
+        });
+      }
+    });
+
     return () => {
       unsubscribeRealtime();
+      unsubscribeMessaging();
     };
   }, [fetchAllData]);
+
+  // Programador automático de recordatorios para citas próximas (24h y 2h antes)
+  useEffect(() => {
+    if (!appointments.length) return;
+
+    const processDueReminders = async () => {
+      const dueList = collectDueUpcomingReminders(appointments);
+      for (const item of dueList) {
+        markUpcomingReminderSent(item.appointment.id, item.windowKey);
+        const content = buildUpcomingReminderContent(item.appointment, item.hoursUntil);
+        const notif = await sendSupabasePushMessage({
+          clientId: item.appointment.clientId,
+          clientPhone: item.appointment.phone,
+          appointmentId: item.appointment.id,
+          type: 'UPCOMING_REMINDER',
+          title: content.title,
+          body: content.body,
+          statusLabel: item.windowKey
+        });
+        setClientNotifications((prev) =>
+          prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev].slice(0, 120)
+        );
+      }
+    };
+
+    processDueReminders();
+    const timer = window.setInterval(processDueReminders, 60000);
+    return () => window.clearInterval(timer);
+  }, [appointments]);
 
   const handleCreateOrder = async (
     newAppointment: Appointment,
@@ -220,14 +327,132 @@ const App: React.FC = () => {
   };
 
   const handleUpdateStatus = async (id: string, status: AppointmentStatus) => {
-    setAppointments((prev) =>
-      prev.map((a) => (a.id === id ? { ...a, status } : a))
+    const targetApt = appointments.find((a) => a.id === id);
+    const updatedAppointments = appointments.map((a) =>
+      a.id === id ? { ...a, status } : a
     );
+    setAppointments(updatedAppointments);
+
+    if (targetApt) {
+      setClients((prev) =>
+        prev.map((c) => {
+          if (
+            (targetApt.clientId && c.id === targetApt.clientId) ||
+            phonesMatch(c.phone, targetApt.phone)
+          ) {
+            const clientApts = updatedAppointments.filter((a) =>
+              phonesMatch(a.phone, c.phone)
+            );
+            const summary = computeClientLoyaltySummary(c, clientApts, catalog);
+            return {
+              ...c,
+              loyaltyPoints: summary.availablePoints
+            };
+          }
+          return c;
+        })
+      );
+    }
+
     const { error } = await updateAppointmentStatusInDb(id, status);
     addToast(
       error ? 'Estado actualizado localmente' : 'Estado actualizado en Supabase',
       'info'
     );
+
+    if (targetApt && targetApt.phone) {
+      const content = buildStatusNotificationContent(targetApt, status);
+      const notif = await sendSupabasePushMessage({
+        clientId: targetApt.clientId,
+        clientPhone: targetApt.phone,
+        appointmentId: targetApt.id,
+        type: 'STATUS_CHANGE',
+        title: content.title,
+        body: content.body,
+        statusLabel: status
+      });
+      setClientNotifications((prev) =>
+        prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev].slice(0, 120)
+      );
+    }
+  };
+
+  const handleSubscribePush = async (
+    phone: string,
+    fullName?: string,
+    clientId?: string
+  ) => {
+    const { subscription, permission } = await subscribeClientToSupabasePush({
+      clientPhone: phone,
+      clientName: fullName,
+      clientId
+    });
+    setPushSubscriptions((prev) => {
+      const exists = prev.some((s) => s.id === subscription.id);
+      return exists
+        ? prev.map((s) => (s.id === subscription.id ? subscription : s))
+        : [subscription, ...prev];
+    });
+    if (permission === 'granted') {
+      addToast('Notificaciones push activadas con Supabase Messaging', 'success');
+    } else if (permission === 'denied') {
+      addToast(
+        'Suscripción guardada, pero el navegador bloqueó avisos del sistema. Verás tus alertas en la bandeja.',
+        'info'
+      );
+    } else {
+      addToast('Suscripción registrada en Supabase Messaging', 'success');
+    }
+  };
+
+  const handleUnsubscribePush = async (phone: string) => {
+    await unsubscribeClientFromSupabasePush(phone);
+    setPushSubscriptions((prev) =>
+      prev.map((s) =>
+        phonesMatch(s.clientPhone, phone) ? { ...s, active: false } : s
+      )
+    );
+    addToast('Notificaciones push pausadas para este teléfono', 'info');
+  };
+
+  const handleMarkNotificationRead = async (id: string) => {
+    setClientNotifications((prev) =>
+      prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+    );
+    await markNotificationReadInDb(id);
+  };
+
+  const handleMarkAllNotificationsRead = async (phone: string) => {
+    setClientNotifications((prev) =>
+      prev.map((n) => (phonesMatch(n.clientPhone, phone) ? { ...n, read: true } : n))
+    );
+    await markAllClientNotificationsReadInDb(phone);
+    addToast('Alertas marcadas como leídas', 'success');
+  };
+
+  const handleSendManualPushReminder = async (apt: Appointment) => {
+    if (!apt.phone) {
+      addToast('Esta cita no tiene teléfono registrado para push', 'error');
+      return;
+    }
+    const targetMs = new Date(`${apt.date}T${apt.time || '09:00'}:00`).getTime();
+    const hoursUntil = Number.isNaN(targetMs)
+      ? 12
+      : Math.max(0.5, (targetMs - Date.now()) / (1000 * 60 * 60));
+    const content = buildUpcomingReminderContent(apt, hoursUntil);
+    const notif = await sendSupabasePushMessage({
+      clientId: apt.clientId,
+      clientPhone: apt.phone,
+      appointmentId: apt.id,
+      type: 'UPCOMING_REMINDER',
+      title: content.title,
+      body: content.body,
+      statusLabel: apt.status
+    });
+    setClientNotifications((prev) =>
+      prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev].slice(0, 120)
+    );
+    addToast(`Alerta push enviada a ${apt.clientName}`, 'success');
   };
 
   const handleUpdateAmount = async (id: string, amount: number) => {
@@ -321,6 +546,89 @@ const App: React.FC = () => {
     addToast('Gasto eliminado', 'info');
   };
 
+  const handleSaveInventoryItem = async (item: InventoryItem) => {
+    setInventory((prev) => {
+      const exists = prev.some((i) => i.id === item.id);
+      return exists
+        ? prev.map((i) => (i.id === item.id ? item : i))
+        : [item, ...prev];
+    });
+    const { error } = await upsertInventoryItemInDb(item);
+    addToast(
+      error
+        ? 'Insumo guardado localmente'
+        : 'Insumo actualizado en Supabase',
+      item.currentStock <= item.minStock ? 'info' : 'success'
+    );
+  };
+
+  const handleDeleteInventoryItem = async (id: string) => {
+    setInventory((prev) => prev.filter((i) => i.id !== id));
+    await deleteInventoryItemInDb(id);
+    addToast('Insumo eliminado del inventario', 'info');
+  };
+
+  const handleRestoreDefaultInventory = async () => {
+    const seeded = await seedDefaultInventoryInDb();
+    setInventory(seeded);
+    addToast('Inventario base de insumos restaurado', 'success');
+  };
+
+  const handleSaveStaffMember = async (member: StaffMember) => {
+    setStaffMembers((prev) => {
+      const exists = prev.some((m) => m.id === member.id);
+      return exists
+        ? prev.map((m) => (m.id === member.id ? member : m))
+        : [...prev, member];
+    });
+    const { error } = await upsertStaffMemberInDb(member);
+    addToast(
+      error
+        ? 'Especialista guardado localmente'
+        : 'Especialista guardado en Supabase',
+      'success'
+    );
+  };
+
+  const handleDeleteStaffMember = async (id: string) => {
+    setStaffMembers((prev) => prev.filter((m) => m.id !== id));
+    await deleteStaffMemberInDb(id);
+    addToast('Especialista eliminado del equipo', 'info');
+  };
+
+  const handleAssignAppointmentStaff = async (
+    appointmentId: string,
+    staffId?: string,
+    staffName?: string,
+    durationMinutes?: number
+  ) => {
+    setAppointments((prev) =>
+      prev.map((a) =>
+        a.id === appointmentId
+          ? {
+              ...a,
+              staffId: staffId || undefined,
+              staffName: staffName || undefined,
+              serviceDurationMinutes:
+                durationMinutes !== undefined ? durationMinutes : a.serviceDurationMinutes
+            }
+          : a
+      )
+    );
+    const { error } = await updateAppointmentStaffInDb(
+      appointmentId,
+      staffId,
+      staffName,
+      durationMinutes
+    );
+    addToast(
+      error
+        ? 'Asignación de técnico guardada localmente'
+        : 'Asignación de técnico actualizada',
+      'success'
+    );
+  };
+
   const handleUpdateNotes = async (id: string, notes: string) => {
     setAppointments((prev) =>
       prev.map((a) => (a.id === id ? { ...a, notes } : a))
@@ -348,6 +656,93 @@ const App: React.FC = () => {
     );
   };
 
+  const handleDeletePayment = async (paymentId: string) => {
+    setPayments((prev) => prev.filter((p) => p.id !== paymentId));
+    await deletePaymentInDb(paymentId);
+    addToast('Pago eliminado del historial', 'info');
+  };
+
+  const handleDeleteClientHistory = async (clientId: string, clientPhone: string) => {
+    setAppointments((prev) =>
+      prev.filter((a) => a.clientId !== clientId && !phonesMatch(a.phone, clientPhone))
+    );
+    setPayments((prev) =>
+      prev.filter((p) => p.clientId !== clientId && !phonesMatch(p.clientPhone, clientPhone))
+    );
+    setClientNotifications((prev) =>
+      prev.filter((n) => n.clientId !== clientId && !phonesMatch(n.clientPhone, clientPhone))
+    );
+    setClients((prev) =>
+      prev.map((c) =>
+        c.id === clientId || phonesMatch(c.phone, clientPhone)
+          ? {
+              ...c,
+              totalVisits: 0,
+              totalSpent: 0,
+              loyaltyPoints: 0,
+              loyaltyPointsRedeemed: 0,
+              loyaltyVouchers: [],
+              loyaltyServiceCycles: {},
+              lastVisit: undefined,
+              updatedAt: Date.now()
+            }
+          : c
+      )
+    );
+    await deleteClientHistoryInDb(clientId, clientPhone);
+    addToast('Historial de prueba y puntos reiniciados en Supabase', 'success');
+  };
+
+  const handleDeleteClientProfile = async (clientId: string, clientPhone: string) => {
+    setAppointments((prev) =>
+      prev.filter((a) => a.clientId !== clientId && !phonesMatch(a.phone, clientPhone))
+    );
+    setPayments((prev) =>
+      prev.filter((p) => p.clientId !== clientId && !phonesMatch(p.clientPhone, clientPhone))
+    );
+    setClientNotifications((prev) =>
+      prev.filter((n) => n.clientId !== clientId && !phonesMatch(n.clientPhone, clientPhone))
+    );
+    setClients((prev) =>
+      prev.filter((c) => c.id !== clientId && !phonesMatch(c.phone, clientPhone))
+    );
+    await deleteClientProfileInDb(clientId, clientPhone);
+    addToast('Ficha completa e historial eliminados', 'info');
+  };
+
+  const handleDeleteStaffHistory = async (staffId: string, staffName?: string) => {
+    const { deletedIds } = await deleteStaffHistoryInDb(staffId, staffName);
+    if (deletedIds.length > 0) {
+      setAppointments((prev) => prev.filter((a) => !deletedIds.includes(a.id)));
+      setPayments((prev) => prev.filter((p) => !deletedIds.includes(p.appointmentId)));
+    }
+    addToast(
+      `Se borraron ${deletedIds.length} cita(s) del historial de ${staffName || 'técnico'}`,
+      'info'
+    );
+  };
+
+  const handleAdminLoyaltyUpdate = async (
+    updatedClient: ClientProfile,
+    canjeLabel?: string
+  ) => {
+    await handleSaveClient(updatedClient);
+    if (canjeLabel && updatedClient.phone) {
+      const notif = await sendSupabasePushMessage({
+        clientId: updatedClient.id,
+        clientPhone: updatedClient.phone,
+        type: 'LOYALTY_REWARD',
+        title: 'Canje Diva Completado',
+        body: `${updatedClient.fullName}: ${canjeLabel}. ¡Gracias por elegir Nails by Diva!`,
+        statusLabel: 'CANJEADO'
+      });
+      setClientNotifications((prev) =>
+        prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev].slice(0, 120)
+      );
+      addToast(`Marcado CANJEADO: ${canjeLabel}`, 'success');
+    }
+  };
+
   const handleSaveFavorite = (phone: string, fav: FavoriteBooking) => {
     const next = { ...favorites, [phone]: fav };
     setFavorites(next);
@@ -362,6 +757,7 @@ const App: React.FC = () => {
   const resetView = () => {
     setLastAppointment(null);
     setPreSelectedService(undefined);
+    setPreSelectedPhone(undefined);
     setCurrentView('booking');
   };
 
@@ -448,8 +844,10 @@ const App: React.FC = () => {
                 onCreateOrder={handleCreateOrder}
                 onRefreshSlots={fetchAllData}
                 preSelectedService={preSelectedService}
+                preSelectedPhone={preSelectedPhone}
                 existingAppointments={appointments}
                 clients={clients}
+                staffMembers={staffMembers}
                 favorites={favorites}
                 settings={settings}
               />
@@ -474,7 +872,13 @@ const App: React.FC = () => {
             appointments={appointments}
             payments={payments}
             catalog={catalog}
+            pushSubscriptions={pushSubscriptions}
+            clientNotifications={clientNotifications}
             onSaveClient={handleSaveClient}
+            onSubscribePush={handleSubscribePush}
+            onUnsubscribePush={handleUnsubscribePush}
+            onMarkNotificationRead={handleMarkNotificationRead}
+            onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
             onGoToBooking={(srvId) => {
               if (srvId) {
                 handleSelectService(srvId);
@@ -508,17 +912,32 @@ const App: React.FC = () => {
               clients={clients}
               settings={settings}
               expenses={expenses}
+              inventory={inventory}
               catalog={catalog}
+              staffMembers={staffMembers}
+              pushSubscriptions={pushSubscriptions}
               dbStatus={dbStatus}
               onRefreshData={fetchAllData}
               onUpdateStatus={handleUpdateStatus}
+              onSendPushReminder={handleSendManualPushReminder}
               onUpdateAmount={handleUpdateAmount}
               onUpdatePayment={handleUpdatePayment}
               onSaveClient={handleSaveClient}
+              onAdminLoyaltyUpdate={handleAdminLoyaltyUpdate}
+              onDeletePayment={handleDeletePayment}
+              onDeleteClientHistory={handleDeleteClientHistory}
+              onDeleteClientProfile={handleDeleteClientProfile}
+              onDeleteStaffHistory={handleDeleteStaffHistory}
+              onSaveStaffMember={handleSaveStaffMember}
+              onDeleteStaffMember={handleDeleteStaffMember}
+              onAssignAppointmentStaff={handleAssignAppointmentStaff}
               onUpdateSettings={handleUpdateSettings}
               onSaveService={handleSaveService}
               onDeleteService={handleDeleteService}
               onRestoreDefaultCatalog={handleRestoreDefaultCatalog}
+              onSaveInventoryItem={handleSaveInventoryItem}
+              onDeleteInventoryItem={handleDeleteInventoryItem}
+              onRestoreDefaultInventory={handleRestoreDefaultInventory}
               onDelete={async (id) => {
                 setAppointments((prev) => prev.filter((a) => a.id !== id));
                 setPayments((prev) => prev.filter((p) => p.appointmentId !== id));

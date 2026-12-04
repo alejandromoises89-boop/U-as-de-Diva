@@ -56,6 +56,12 @@ export interface Appointment {
   thankYouSent?: boolean;
   notes?: string; 
   nailShape?: string;
+  discountApplied?: number;
+  pointsRedeemed?: number;
+  loyaltyVoucherCode?: string;
+  staffId?: string;
+  staffName?: string;
+  serviceDurationMinutes?: number;
 }
 
 export interface PaymentRecord {
@@ -81,6 +87,30 @@ export interface PaymentRecord {
   createdAt: number;
 }
 
+export interface LoyaltyVoucher {
+  code: string;
+  label: string;
+  pointsCost: number;
+  discountAmount: number;
+  createdAt: number;
+  serviceKey?: string;
+  serviceTitle?: string;
+  status?: 'ACTIVO' | 'CANJEADO';
+  used?: boolean;
+  usedAt?: number;
+  appointmentId?: string;
+}
+
+export interface LoyaltyServiceCycle {
+  serviceKey: string;
+  serviceTitle: string;
+  manualPoints?: number;
+  redeemedCycles: number;
+  lastRedeemedAt?: number;
+  lastStatus?: 'ACUMULANDO' | 'LISTO_CANJE' | 'CANJEADO';
+  archivedAppointmentIds: string[];
+}
+
 export interface ClientProfile {
   id: string;
   authUserId?: string;
@@ -94,6 +124,10 @@ export interface ClientProfile {
   allergiesNotes?: string;
   totalVisits: number;
   totalSpent: number;
+  loyaltyPoints?: number;
+  loyaltyPointsRedeemed?: number;
+  loyaltyVouchers?: LoyaltyVoucher[];
+  loyaltyServiceCycles?: Record<string, LoyaltyServiceCycle>;
   lastVisit?: string;
   createdAt: number;
   updatedAt?: number;
@@ -168,6 +202,58 @@ export interface FinancialStats {
   income: number;
   expenses: number;
   net: number;
+}
+
+export interface InventoryItem {
+  id: string;
+  name: string;
+  category: string;
+  serviceType?: string;
+  currentStock: number;
+  minStock: number;
+  unit: string;
+  supplier?: string;
+  notes?: string;
+  updatedAt: number;
+}
+
+export type ClientNotificationType = 'STATUS_CHANGE' | 'UPCOMING_REMINDER' | 'LOYALTY_REWARD';
+
+export interface PushSubscriptionRecord {
+  id: string;
+  clientId?: string;
+  clientPhone: string;
+  clientName?: string;
+  channelTopic: string;
+  permissionStatus: 'granted' | 'denied' | 'default';
+  platform: string;
+  notifyUpcoming: boolean;
+  notifyStatus: boolean;
+  active: boolean;
+  lastSeenAt: number;
+}
+
+export interface ClientNotification {
+  id: string;
+  clientId?: string;
+  clientPhone: string;
+  appointmentId?: string;
+  type: ClientNotificationType;
+  title: string;
+  body: string;
+  statusLabel?: string;
+  read: boolean;
+  deliveredPush?: boolean;
+  createdAt: number;
+}
+
+export interface StaffMember {
+  id: string;
+  name: string;
+  role: string;
+  specialty?: string;
+  active: boolean;
+  createdAt?: number;
 }
 
 export interface DatabaseStatus {
